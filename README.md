@@ -13,14 +13,15 @@
 
 agentseeai has NO brain. It does NOT think, does NOT decide, and does NOT contain an AI. It is only the body: it gives your AI agent full eyes (see the screen) and full hands (do anything on the computer). With agentseeai, your AI can do ANYTHING a human can do on a computer - open apps, browse the web, fill forms, edit files, manage windows, copy/paste, click buttons, type text, read the screen, and more. The AI agent you already use (Claude, Codex, Gemini CLI, Cursor, or a local model) is the brain that decides what to do. agentseeai is just the eyes and hands that execute it. No AI, no API key, no cloud inside agentseeai.
 
-**v2.2.0 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
+**v2.3.0 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
 
 ## Status
 
-**Progress: 100% complete** for the v2.2.0 audit batch (20 of 20 tasks done).
+**Progress: 100% complete** for the v2.3.0 speed/control batch (12 of 12 tasks done).
 
-- [x] Every audit finding fixed, except one (see below)
-- [x] 21 headless tests passing
+- [x] Capture ring, JPEG delivery, ephemeral screenshots, log rotation
+- [x] Element IDs + `click_element`, background UIA actions, `burst`, window management
+- [x] 32 headless tests passing
 - [x] Fast-server auth intentionally NOT added: the server binds 127.0.0.1 only, by design
 
 ## Quick demo (3 lines)
@@ -127,11 +128,14 @@ Prints `http://127.0.0.1:8765/?t=TOKEN`. Open in browser. STOP blocks all action
 ## What it can do (full list)
 
 **Eyes (seeing):**
-- `screenshot` - capture screen (max 1280px wide), returns image + "% changed since last look"
+- `screenshot` - capture screen (max 1280px wide, sent as JPEG by default), returns image + "% changed since last look"
+- `burst` - full-speed capture into RAM only (no disk), returns real fps + the last frame
 - `read_screen` - OCR the screen to text (needs tesseract); supports `read_screen x y w h` to OCR only a region (5-10x faster)
-- `elements` / `tree` - dump accessibility tree (buttons, inputs, windows with coordinates)
+- `elements` / `tree` - dump accessibility tree (buttons, inputs, windows with coordinates) with short IDs (`e1`, `e2`, ...)
 - `find_text` / `find` - find UI elements by name (AX + OCR + fuzzy, returns top matches with coords)
 - `click_text` - click a UI element by name (AX first, OCR-word fallback if no accessibility tree)
+- `click_element` - click by the short element ID from `tree` / `find` (no coordinate math)
+- `uia` - background UIA action by name: invoke / set_value / toggle / select / expand (Windows, no focus steal)
 - `zoom` - magnify a region 2x
 - `record` - capture N seconds as a contact sheet of frames
 - `find_image` (v2 NEW) - find an image/template on screen (cv2)
@@ -157,10 +161,12 @@ Prints `http://127.0.0.1:8765/?t=TOKEN`. Open in browser. STOP blocks all action
 **Info:**
 - `windows` - list all windows
 - `focus(title)` - focus a window
+- `window(title, action, ...)` - focus / minimize / maximize / restore / close / move / resize
 - `open_app(name)` - launch an app (adaptive wait)
 - `clip_get` / `clip_set` - clipboard
 - `screens` / `set_screen(idx)` - multi-monitor
 - `status` - platform, monitors, config, engine status
+- `clean` - delete the ephemeral screenshot file(s) now
 
 **Safety / cowork (human-in-the-loop):**
 - `ask_approval(question, timeout)` - blocks until human approves/denies in viewer
@@ -201,7 +207,13 @@ agentseeai never thinks. It only sees and acts. Your AI agent is the brain. agen
   "monitor": 1,
   "allowlist": [],
   "denylist": ["Taskmgr.exe", "SystemSettings.exe"],
-  "ocr_lang": "eng"
+  "ocr_lang": "eng",
+  "image_format": "jpeg",
+  "capture_ring": true,
+  "capture_fps": 30,
+  "capture_idle_s": 10,
+  "shot_ttl_s": 120,
+  "tool_profile": "full"
 }
 ```
 
@@ -237,13 +249,13 @@ Prints lazy-import time, frame fresh/cached time, OCR time, cache-hit time, and 
 cd agentseeai && python -m pytest tests/ -q
 agentseeai doctor && agentseeai bench
 ```
-21 tests, headless-safe (no display needed).
+32 tests, headless-safe (no display needed).
 
 ## Files
 
 - `agentseeai/_core.py` - core (single module)
 - `agentseeai/__init__.py` - package entry
-- `tests/test_v2.py` - 21 tests
+- `tests/test_v2.py` - 32 tests
 - `README.md` - this file
 - `LICENSE` - MIT
 

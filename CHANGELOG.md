@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.3.0] - 2026-12-23
+
+### Added
+- Capture ring: one background thread keeps the latest frame; tools read it instantly
+- JPEG delivery by default (much faster and smaller than PNG for AI images)
+- Ephemeral screenshots: one file max, TTL auto-delete, private dir, `clean` command
+- Element IDs (`e1`, `e2`, ...) and `click_element`
+- Background UIA actions (`uia`): invoke / set_value / toggle / select / expand without focus steal
+- `burst`: full-speed RAM-only capture with real fps
+- `window` management: focus / minimize / maximize / restore / close / move / resize
+- Changed-region hints and action timing in every result
+- MCP tool profiles (`full` / `minimal`) and protocol version negotiation
+- Events log rotation
+
+### Changed
+- Windows window/app helpers use pygetwindow + ctypes (no pywin32 / psutil needed)
+- 32 headless tests
+
 ## [2.2.0] - 2026-11-21
 
 ### Fixed (audit pass)

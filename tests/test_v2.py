@@ -412,3 +412,40 @@ def test_event_log_rotation(monkeypatch, tmp_path):
     assert events.exists()
     assert events.with_suffix(".jsonl.1").exists()
     assert events.stat().st_size < 100
+
+
+# ---------------------------------------------------------------- v2.3: control core
+def test_element_ids_and_click(fake_desktop, monkeypatch):
+    from types import SimpleNamespace
+    node = SimpleNamespace(
+        id="button:TestBtn:10:20:100:30", role="button", name="TestBtn", value="",
+        bounds=(10, 20, 100, 30), enabled=True, focused=False, selected=False,
+    )
+    monkeypatch.setattr(A, "ax_tree", lambda: [node])
+    A.CFG["settle_ms"] = 0
+    A._E.invalidate()
+    A._E.frame(fresh=True)  # fresh 1280x800 fake, stale ring state clear
+    img, msg = A.elements()
+    eid = A._eid_for(node.id)
+    assert eid in msg
+    img, msg = A.click_element(eid)
+    clicked = [c for c in fake_desktop.pag.calls if c[0] == "click"]
+    assert clicked and clicked[-1] == ("click", 60, 35, 1, "left"), (clicked, A._E._out, A._E._mon_bounds)
+    img, msg = A.click_element("e999999")
+    assert "NOT FOUND" in msg
+
+
+def test_control_tools_registered():
+    assert "click_element" in A.CLI_NAMES and "uia" in A.CLI_NAMES
+    assert "click_element" in A._MCP_TOOLS and "uia" in A._MCP_TOOLS
+
+
+def test_burst_ram_only(fake_desktop):
+    A.CFG["settle_ms"] = 0
+    img, msg = A.burst(0.05, max_frames=5)
+    assert "burst" in msg and "disk" in msg
+
+
+def test_window_action_not_found(fake_desktop):
+    img, msg = A.window_action("zz_no_such_window_zz_123")
+    assert "NOT FOUND" in msg or "error" in msg

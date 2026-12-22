@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agentseeai v2.2.0 — THE FAST EDITION (2026-11-21).
+Agentseeai v2.3.0 — THE FAST EDITION (2026-11-21).
 Eyes + hands for ANY AI agent. No AI and no API key inside.
 The agent you already use (Claude Code, Codex, Gemini CLI, Cursor...) is the brain.
 
@@ -76,7 +76,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 __version__ = VERSION
 BUILD_DATE = "2026-11-21"
 
@@ -908,6 +908,34 @@ def _ax_walk() -> list:
 AXNode = None  # ax_tree dataclass andar hai; type-only use
 
 
+_EIDS: dict[str, str] = {}
+_EID_N = [0]
+
+
+def _eid_for(node_id: str) -> str:
+    """Stable short id (e1, e2, ...) for an AX node, so agents can target it."""
+    eid = _EIDS.get(node_id)
+    if eid is None:
+        _EID_N[0] += 1
+        eid = f"e{_EID_N[0]}"
+        _EIDS[node_id] = eid
+        if len(_EIDS) > 500:
+            for k in list(_EIDS)[:100]:
+                _EIDS.pop(k, None)
+    return eid
+
+
+def _ax_center_scaled(node) -> tuple[int, int]:
+    """AX center (real screen px) in SCALED screenshot coords (click space)."""
+    x, y, w, h = node.bounds
+    cx, cy = x + w // 2, y + h // 2
+    if _E._out[0]:
+        pag = _pyautogui()
+        W, H = pag.size()
+        return round(cx * _E._out[0] / W), round(cy * _E._out[1] / H)
+    return cx, cy
+
+
 def ax_to_text(nodes, max_lines=300):
     lines = []
     for n in nodes[:max_lines]:
@@ -921,7 +949,7 @@ def ax_to_text(nodes, max_lines=300):
             flags.append("SELECTED")
         flag_str = f" [{', '.join(flags)}]" if flags else ""
         val = f" = '{n.value}'" if n.value else ""
-        lines.append(f"{n.id} | {n.role} | '{n.name}'{val} @({x},{y},{w},{h}){flag_str}")
+        lines.append(f"{_eid_for(n.id)} {n.id} | {n.role} | '{n.name}'{val} @({x},{y},{w},{h}){flag_str}")
     if len(nodes) > max_lines:
         lines.append(f"... and {len(nodes) - max_lines} more")
     return "\n".join(lines)
@@ -1279,6 +1307,20 @@ def zoom(x: int, y: int, w: int = 200, h: int = 200):
     return zimg, f"zoomed {zimg.width}x{zimg.height} around ({x},{y})"
 
 
+def burst(seconds: float = 1.0, max_frames: int = 120):
+    """Full-speed capture into RAM only: last frame + real fps, zero disk."""
+    guard()
+    end = time.time() + float(seconds)
+    t0 = time.time()
+    n = 0
+    img = _E.frame(fresh=True)
+    while time.time() < end and n < max_frames:
+        img = _E.frame(fresh=True)
+        n += 1
+    dt = max(1e-6, time.time() - t0)
+    return img, f"burst {n} frames in {dt:.2f}s = {n / dt:.1f} fps (RAM only, kuch disk par nahi)"
+
+
 def record(seconds: float = 3.0, fps: float = 2.0):
     guard()
     PIL = _pil()
@@ -1342,16 +1384,8 @@ def find_text(query: str, top: int = 3):
     nodes = ax_tree()
     el = find_element(nodes, query)
     if el:
-        x, y, w, h = el.bounds
-        cx, cy = x + w // 2, y + h // 2
-        if _E._out[0]:
-            pag = _pyautogui()
-            W, H = pag.size()
-            sx = round(cx * _E._out[0] / W)
-            sy = round(cy * _E._out[1] / H)
-        else:
-            sx, sy = cx, cy
-        matches.append(f"AX: {el.id} @({sx},{sy}) role={el.role} name='{el.name}'")
+        sx, sy = _ax_center_scaled(el)
+        matches.append(f"AX: {_eid_for(el.id)} {el.id} @({sx},{sy}) role={el.role} name='{el.name}'")
 
     analysis = _OCR.analyze(img)
     words = [wd for wd in analysis["words"] if wd["w"]]
@@ -1378,15 +1412,7 @@ def click_text(query: str, button: str = "left", clicks: int = 1):
     nodes = ax_tree()
     el = find_element(nodes, query)
     if el:
-        x, y, w, h = el.bounds
-        cx, cy = x + w // 2, y + h // 2
-        if _E._out[0]:
-            pag = _pyautogui()
-            W, H = pag.size()
-            sx = round(cx * _E._out[0] / W)
-            sy = round(cy * _E._out[1] / H)
-        else:
-            sx, sy = cx, cy
+        sx, sy = _ax_center_scaled(el)
         return click(sx, sy, button=button, clicks=clicks)
 
     img = _E.frame()
@@ -1401,6 +1427,71 @@ def click_text(query: str, button: str = "left", clicks: int = 1):
                 res = click(sx, sy, button=button, clicks=clicks)
                 return res[0], f"clicked OCR word '{target}' @({sx},{sy}) {round(ranked[0][0])}% match. {res[1]}"
     return img, f"NOT FOUND: '{query}' (AX + OCR dono me nahi)"
+
+
+def click_element(eid: str, button: str = "left", clicks: int = 1):
+    """Click an AX element by its short id from `tree`/`find` (e.g. e12)."""
+    guard()
+    for n in ax_tree():
+        if _eid_for(n.id) == eid:
+            sx, sy = _ax_center_scaled(n)
+            return click(sx, sy, button=button, clicks=clicks)
+    return _E.frame(), f"NOT FOUND element '{eid}' (run tree again for fresh ids)"
+
+
+def uia_action(query: str, action: str = "invoke", value: str = ""):
+    """Act on a UI element by name WITHOUT stealing focus (Windows UIA).
+
+    action: invoke | set_value | toggle | select | expand | collapse | focus
+    """
+    guard()
+    if sys.platform != "win32":
+        return _E.frame(), "uia background actions are Windows-only"
+    if not _probe("uiautomation"):
+        return _E.frame(), "uiautomation not installed (pip install uiautomation)"
+    import uiautomation as auto
+    q = (query or "").lower().strip()
+    found = []
+
+    def walk(el, depth=0):
+        if found or depth > 12:
+            return
+        try:
+            if q and q in (el.Name or "").lower():
+                found.append(el)
+                return
+        except Exception:
+            pass
+        try:
+            for child in el.GetChildren():
+                walk(child, depth + 1)
+        except Exception:
+            pass
+
+    walk(auto.GetRootControl())
+    if not found:
+        return _E.frame(), f"NOT FOUND: '{query}'"
+    el = found[0]
+    try:
+        if action == "invoke":
+            el.GetInvokePattern().Invoke()
+        elif action in ("set_value", "set_text"):
+            el.GetValuePattern().SetValue(value)
+        elif action == "toggle":
+            el.GetTogglePattern().Toggle()
+        elif action == "select":
+            el.GetSelectionItemPattern().Select()
+        elif action == "expand":
+            el.GetExpandCollapsePattern().Expand()
+        elif action == "collapse":
+            el.GetExpandCollapsePattern().Collapse()
+        elif action == "focus":
+            el.SetFocus()
+        else:
+            return _E.frame(), f"unknown action '{action}'"
+    except Exception as e:
+        return _E.frame(), f"uia {action} failed: {e}"
+    return _E.frame(), f"uia {action} ok on '{el.Name}' (no focus steal)"
 
 
 def find_image(template_path: str, threshold: float = 0.8):
@@ -1608,6 +1699,60 @@ def open_app(name: str):
     return img, f"opened '{name}'. changed {_E.change(img)}%"
 
 
+def window_action(title_query: str, action: str = "focus", x: int = None, y: int = None, w: int = None, h: int = None):
+    """Manage a window by title: focus/minimize/maximize/restore/close/move/resize."""
+    guard()
+    if sys.platform == "win32":
+        try:
+            import pygetwindow as gw
+            wins = [win for win in gw.getAllWindows() if title_query.lower() in (win.title or "").lower()]
+            if not wins:
+                return _E.frame(), f"window NOT FOUND: '{title_query}'"
+            win = wins[0]
+            if action == "focus":
+                win.activate()
+            elif action == "minimize":
+                win.minimize()
+            elif action == "maximize":
+                win.maximize()
+            elif action == "restore":
+                win.restore()
+            elif action == "close":
+                win.close()
+            elif action == "move" and x is not None and y is not None:
+                win.moveTo(int(x), int(y))
+            elif action == "resize" and w and h:
+                win.resizeTo(int(w), int(h))
+            else:
+                return _E.frame(), f"unknown action '{action}' (or missing x/y/w/h)"
+            return _E.frame(fresh=True), f"window '{win.title}' {action} ok"
+        except Exception as e:
+            return _E.frame(), f"window error: {e}"
+    if sys.platform == "darwin":
+        return _E.frame(), "window move/resize on macOS not supported yet (use focus)"
+    try:
+        wid = subprocess.check_output(["xdotool", "search", "--name", title_query], text=True, stderr=subprocess.DEVNULL).split()
+        if not wid:
+            return _E.frame(), f"window NOT FOUND: '{title_query}'"
+        w0 = wid[0]
+        if action == "focus":
+            subprocess.run(["xdotool", "windowactivate", w0], check=False)
+        elif action == "minimize":
+            subprocess.run(["xdotool", "windowminimize", w0], check=False)
+        elif action == "maximize":
+            subprocess.run(["wmctrl", "-r", title_query, "-b", "add,maximized_vert,maximized_horz"], check=False)
+        elif action == "close":
+            subprocess.run(["xdotool", "windowclose", w0], check=False)
+        elif action in ("move", "resize"):
+            subprocess.run(["xdotool", "windowmove", w0, str(x or 0), str(y or 0)], check=False)
+            subprocess.run(["xdotool", "windowsize", w0, str(w or 800), str(h or 600)], check=False)
+        else:
+            return _E.frame(), f"unknown action '{action}'"
+        return _E.frame(fresh=True), f"window {action} ok on '{title_query}'"
+    except Exception as e:
+        return _E.frame(), f"window error: {e}"
+
+
 def clip_get():
     guard()
     try:
@@ -1735,11 +1880,12 @@ CLI_NAMES = {
     "type": type_text, "type_text": type_text, "key": key, "hold_key": hold_key,
     "mouse_down": mouse_down, "mouse_up": mouse_up, "cursor_position": cursor_position,
     "wait": wait_change, "wait_change": wait_change, "wait_for_text": wait_for_text,
-    "zoom": zoom, "record": record, "read_screen": read_screen, "ocr": read_screen,
-    "find": find_text, "find_text": find_text, "click_text": click_text,
+    "zoom": zoom, "record": record, "burst": burst, "read_screen": read_screen, "ocr": read_screen,
+    "find": find_text, "find_text": find_text, "click_text": click_text, "click_element": click_element,
+    "uia": uia_action,
     "find_image": find_image, "pixel": pixel, "find_color": find_color,
     "tree": elements, "elements": elements,
-    "windows": windows, "focus": focus, "open_app": open_app,
+    "windows": windows, "focus": focus, "open_app": open_app, "window": window_action,
     "clip_get": clip_get, "clip_set": clip_set, "screens": screens, "set_screen": set_screen,
     "status": status, "ask_approval": ask_approval,
 }
@@ -2303,9 +2449,9 @@ def _schema_for(fn) -> dict:
 
 
 _MCP_TOOLS = ["screenshot", "click", "move", "drag", "scroll", "hscroll", "type_text", "key", "hold_key",
-              "mouse_down", "mouse_up", "cursor_position", "wait_change", "wait_for_text", "zoom", "record",
-              "read_screen", "find_text", "click_text", "find_image", "pixel", "find_color",
-              "elements", "windows", "focus", "open_app", "clip_get", "clip_set", "screens", "set_screen",
+              "mouse_down", "mouse_up", "cursor_position", "wait_change", "wait_for_text", "zoom", "record", "burst",
+              "read_screen", "find_text", "click_text", "click_element", "uia", "find_image", "pixel", "find_color",
+              "elements", "windows", "focus", "open_app", "window", "clip_get", "clip_set", "screens", "set_screen",
               "status", "ask_approval", "do"]
 
 
