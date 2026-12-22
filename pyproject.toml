@@ -28,16 +28,20 @@ dependencies = [
 
 [project.optional-dependencies]
 ocr = ["pytesseract>=0.3.10"]
-windows = ["uiautomation>=2.0.0"]
+windows = ["uiautomation>=2.0.0", "dxcam>=0.3.0", "winsdk>=1.0.0b10"]
 macos = ["atomacos>=0.1.0"]
 linux = ["python-xlib>=0.31"]
 cv = ["opencv-python>=4.11.0", "numpy>=1.26.0"]
+browser = ["websocket-client>=1.6.0"]
 dev = ["pytest>=8.0.0", "pytest-xvfb>=1.0.0", "ruff>=0.6.0", "mypy>=1.10.0"]
 all = [
     "pytesseract>=0.3.10",
     "opencv-python>=4.11.0",
     "numpy>=1.26.0",
+    "websocket-client>=1.6.0",
     "uiautomation>=2.0.0; sys_platform == 'win32'",
+    "dxcam>=0.3.0; sys_platform == 'win32'",
+    "winsdk>=1.0.0b10; sys_platform == 'win32'",
     "atomacos>=0.1.0; sys_platform == 'darwin'",
     "python-xlib>=0.31; sys_platform == 'linux'",
 ]

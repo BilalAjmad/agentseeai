@@ -1,5 +1,6 @@
 """agentseeai v2 headless test-suite (koi display/pyautogui nahi chahiye)."""
 
+import json
 import os
 import sys
 import time
@@ -365,6 +366,7 @@ def test_capture_ring(monkeypatch):
     monkeypatch.setattr(A._E, "grab", fake_grab)
     A._E.stop_ring()
     assert _wait_until(lambda: not A._E._ring_on)
+    A._E._img = None
     assert A._E.start_ring()
     try:
         assert _wait_until(lambda: A._E._img is not None)
@@ -401,6 +403,148 @@ def test_changed_regions():
         assert A._E.changed_regions(white) == []
     finally:
         A._prev[0] = saved
+
+
+@pytest.mark.skipif(not A._OCR._win_ok(), reason="Windows OCR (winsdk) not available")
+def test_windows_ocr():
+    import PIL.Image
+    import PIL.ImageDraw
+    import PIL.ImageFont
+    img = PIL.Image.new("RGB", (600, 200), "white")
+    d = PIL.ImageDraw.Draw(img)
+    try:
+        font = PIL.ImageFont.truetype("arial.ttf", 40)
+    except Exception:
+        font = PIL.ImageFont.load_default()
+    d.text((20, 60), "HELLO WORLD 123", fill="black", font=font)
+    words = A._OCR._win_words(img)
+    text = " ".join(w["w"] for w in words).upper()
+    assert "HELLO" in text and "123" in text
+    assert all(w["w_px"] > 0 and w["h_px"] > 0 for w in words)
+
+
+def test_grab_fast_never_raises():
+    # DXGI is optional: unsupported GPU/driver must degrade, never crash
+    out = A._E._grab_fast()
+    assert isinstance(out, tuple) and len(out) == 2
+    img, tried = out
+    assert img is None or img.width > 0
+    assert isinstance(tried, bool)
+
+
+def test_cdp_roundtrip():
+    import json as _json
+    import socket as _socket
+    import threading
+    ws_mod = pytest.importorskip("websockets.sync.server")
+
+    seen = {}
+
+    def handler(conn):
+        for raw in conn:
+            req = _json.loads(raw)
+            seen["method"] = req["method"]
+            conn.send(_json.dumps({"id": req["id"], "result": {"result": {"value": "pong"}}}))
+
+    sock = _socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    server = ws_mod.serve(handler, "127.0.0.1", port)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    A._cdp_close()
+    try:
+        A._cdp_connect(url=f"ws://127.0.0.1:{port}")
+        res = A._cdp_call("Runtime.evaluate", {"expression": "1"})
+        assert res["result"]["value"] == "pong"
+        assert seen["method"] == "Runtime.evaluate"
+    finally:
+        A._cdp_close()
+        server.shutdown()
+
+
+# ---------------------------------------------------------------- v2.3: MCP resources / progress
+def test_mcp_resources(monkeypatch, capsys):
+    import io
+    monkeypatch.setattr(A._E, "start_ring", lambda: False)
+    monkeypatch.setattr(A, "fast_server_alive", lambda port=None, timeout=0.25: True)
+    A._LAST_SHOT.update(data=b"\xff\xd8fake", mime="image/jpeg")
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": A.SCREENSHOT_URI}},
+        {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "agentseeai://nope"}},
+    ]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(json.dumps(r) for r in reqs) + "\n"))
+    A.run_mcp()
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert "resources" in out[0]["result"]["capabilities"]
+    assert out[1]["result"]["resources"][0]["uri"] == A.SCREENSHOT_URI
+    assert out[2]["result"]["contents"][0]["blob"]
+    assert "error" in out[3]
+
+
+def test_progress_notifications(capsys):
+    A._progress("tok", 1, 2, "step")
+    note = json.loads(capsys.readouterr().out.strip())
+    assert note["method"] == "notifications/progress"
+    assert note["params"]["progressToken"] == "tok" and note["params"]["progress"] == 1
+
+
+def test_execute_steps_reports_progress(monkeypatch):
+    import PIL.Image
+    monkeypatch.setattr(A, "guard", lambda: None)
+    monkeypatch.setattr(A, "guard_look", lambda: None)
+    monkeypatch.setitem(A.CLI_NAMES, "fake_step", lambda: (PIL.Image.new("RGB", (8, 8)), "ok"))
+    calls = []
+    img, msg = A.execute_steps([{"cmd": "fake_step"}, {"cmd": "fake_step"}],
+                               progress=lambda v, t, m=None: calls.append((v, t, m)))
+    assert calls == [(1, 2, "fake_step"), (2, 2, "fake_step")]
+    assert "1. fake_step: ok" in msg
+
+
+# ---------------------------------------------------------------- v2.3: leases / trace
+def test_leases(monkeypatch, tmp_path):
+    monkeypatch.setattr(A, "LEASES_FILE", tmp_path / "leases.json")
+    img, msg = A.lease("agent-a", ttl=60)
+    assert "agent-a" in msg
+    img, msg = A.lease("agent-b", ttl=60)
+    assert "LEASE BUSY" in msg
+    img, msg = A.lease_release("agent-b")
+    assert "not your lease" in msg
+    img, msg = A.lease_release("agent-a")
+    assert "released" in msg
+    img, msg = A.lease("agent-b", ttl=60)
+    assert "agent-b" in msg
+    # expiry frees it
+    data = A._leases_read()
+    data["input"]["expires"] = time.time() - 1
+    A._leases_write(data)
+    img, msg = A.lease("agent-c", ttl=60)
+    assert "agent-c" in msg
+    A.lease_release("agent-c")
+
+
+def test_act_blocks_on_foreign_lease(fake_desktop, monkeypatch, tmp_path):
+    monkeypatch.setattr(A, "LEASES_FILE", tmp_path / "leases.json")
+    monkeypatch.delenv("AGENTSEEAI_OWNER", raising=False)
+    A._leases_write({"input": {"owner": "other-agent", "expires": time.time() + 60, "pid": 1}})
+    with pytest.raises(RuntimeError):
+        A.click(10, 10, no_look=True)
+    A._leases_write({"input": {"owner": "local", "expires": time.time() + 60, "pid": 1}})
+    A.CFG["settle_ms"] = 0
+    img, msg = A.click(10, 10, no_look=True)
+    assert img is None and "fast" in msg
+    A._leases_write({})
+
+
+def test_trace(monkeypatch, tmp_path, capsys):
+    events = tmp_path / "events.jsonl"
+    monkeypatch.setattr(A, "EVENTS_PATH", events)
+    A._event_append({"t": time.time(), "action": "click", "changed": 4.2})
+    A._event_append({"t": time.time(), "approval": "abc", "question": "Allow?"})
+    img, msg = A.trace()
+    assert "click" in msg and "approval abc" in msg
 
 
 def test_event_log_rotation(monkeypatch, tmp_path):

@@ -122,6 +122,7 @@ DEFAULT_CONFIG = {
     "shot_ttl_s": 120,            # screenshot file auto-delete age
     "events_max_bytes": 5242880,  # events jsonl rotate size
     "tool_profile": "full",       # full | minimal (kam tools = kam context)
+    "image_delivery": "inline",   # inline | resource (resource_link + resources/read)
     "no_effect_threshold": 0.05,  # changed % isse kam = "no visible effect" warning
 }
 CFG: dict[str, Any] = DEFAULT_CONFIG.copy()
@@ -326,6 +327,8 @@ class FrameEngine:
         self._ring_thread = None
         self._ring_stop = threading.Event()
         self._last_read = 0.0
+        self._dxcam = None
+        self._dx_broken = False
 
     # -- mss lifecycle ---------------------------------------------------
     def _grabber(self):
@@ -379,15 +382,45 @@ class FrameEngine:
         return raw_img
 
     # -- capture ring (v2.3) -------------------------------------------------
+    def _grab_fast(self):
+        """DXGI (dxcam) frame on Windows. Returns (image, tried).
+
+        (None, False) = unavailable/failed -> caller uses grab().
+        (None, True)  = dxcam is active but had no new frame yet.
+        """
+        if sys.platform != "win32" or not _probe("dxcam") or self._dx_broken:
+            return None, False
+        try:
+            if self._dxcam is None:
+                import dxcam
+                self._dxcam = dxcam.create(output_idx=max(0, int(MONITOR_IDX) - 1), output_color="RGB")
+            arr = self._dxcam.grab()
+            if arr is None:
+                return None, True
+            return _pil().Image.fromarray(arr), True
+        except Exception:
+            self._dxcam = None
+            self._dx_broken = True  # do not pay the failed init again
+            return None, False
+
     def _ring_loop(self):
         """One writer: capture continuously, keep only the latest frame."""
         interval = 1.0 / max(1.0, float(CFG.get("capture_fps", 30)))
         idle = float(CFG.get("capture_idle_s", 10))
         try:
             while not self._ring_stop.is_set():
+                if time.time() - self._last_read > idle:
+                    break
                 t0 = time.time()
                 try:
-                    raw = self.grab()
+                    if self._img is None:
+                        raw = self.grab()  # deterministic first frame
+                    else:
+                        fast, tried = self._grab_fast()
+                        if fast is None and tried:
+                            time.sleep(0.005)  # dxcam active, no new frame yet
+                            continue
+                        raw = fast if fast is not None else self.grab()
                     w = min(MAXW, raw.width)
                     img = raw.resize((w, round(raw.height * w / raw.width)))
                     with _lock:
@@ -397,8 +430,6 @@ class FrameEngine:
                         self._out[:] = [img.width, img.height]
                 except Exception:
                     time.sleep(0.1)
-                if time.time() - self._last_read > idle:
-                    break
                 dt = time.time() - t0
                 if dt < interval:
                     time.sleep(interval - dt)
@@ -566,18 +597,59 @@ class OCREngine:
         want = str(CFG.get("ocr_engine", "auto")).lower()
         if want == "off":
             self._engine = "off"
+        elif want == "windows":
+            self._engine = "windows" if self._win_ok() else "off"
         elif want == "rapidocr":
             self._engine = "rapidocr" if self._load_rapid() else "off"
         elif want == "tesseract":
             self._engine = "tesseract" if _probe("pytesseract") else "off"
-        else:  # auto
-            if self._load_rapid():
+        else:  # auto: fastest local engine first
+            if self._win_ok():
+                self._engine = "windows"
+            elif self._load_rapid():
                 self._engine = "rapidocr"
             elif _probe("pytesseract"):
                 self._engine = "tesseract"
             else:
                 self._engine = "off"
         return self._engine
+
+    def _win_ok(self) -> bool:
+        return sys.platform == "win32" and _probe("winsdk")
+
+    def _win_words(self, img) -> list[dict]:
+        """Windows built-in OCR (fast, local, no extra binary)."""
+        import asyncio
+
+        from winsdk.windows.graphics.imaging import BitmapDecoder
+        from winsdk.windows.media.ocr import OcrEngine
+        from winsdk.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "BMP")
+        payload = buf.getvalue()
+
+        async def go():
+            stream = InMemoryRandomAccessStream()
+            writer = DataWriter(stream)
+            writer.write_bytes(payload)
+            await writer.store_async()
+            await writer.flush_async()
+            decoder = await BitmapDecoder.create_async(stream)
+            bitmap = await decoder.get_software_bitmap_async()
+            engine = OcrEngine.try_create_from_user_profile_languages()
+            if engine is None:
+                return []
+            result = await engine.recognize_async(bitmap)
+            words = []
+            for line in result.lines:
+                for wd in line.words:
+                    r = wd.bounding_rect
+                    words.append({"w": wd.text, "x": r.x, "y": r.y,
+                                  "w_px": r.width, "h_px": r.height, "conf": 95.0})
+            return words
+
+        return asyncio.run(go())
 
     def _load_rapid(self):
         if self._rapid is not None:
@@ -654,7 +726,9 @@ class OCREngine:
         engine = self._pick()
         words = []
         try:
-            if engine == "rapidocr":
+            if engine == "windows":
+                words = self._win_words(img)
+            elif engine == "rapidocr":
                 try:
                     words = self._rapid_words(img)
                 except Exception:
@@ -681,7 +755,7 @@ class OCREngine:
 
     def text(self, img) -> str:
         if self._pick() == "off":
-            return "OCR not available (install pytesseract or rapidocr)"
+            return "OCR not available (install winsdk / pytesseract / rapidocr)"
         return self.analyze(img)["text"]
 
     def region_text(self, img, box: tuple[int, int, int, int]) -> str:
@@ -1089,6 +1163,9 @@ def act(fn, settle=None, no_look: bool = False):
     guard()
     if not check_app_allowed():
         raise RuntimeError("Current app is denylisted or not in allowlist.")
+    held = _leases_read().get("input")
+    if held and held.get("owner") != _owner() and float(held.get("expires", 0)) > time.time():
+        raise RuntimeError(f"input lease held by '{held['owner']}' ({round(float(held['expires']) - time.time())}s left). Wait or `agentseeai lease-release`.")
     # require_confirm gating: apps in this list need human approval (fail closed)
     name = _foreground_app_name()
     rc = [r.lower() for r in (CFG.get("require_confirm") or [])]
@@ -1753,6 +1830,197 @@ def window_action(title_query: str, action: str = "focus", x: int = None, y: int
         return _E.frame(), f"window error: {e}"
 
 
+# ---------------------------------------------------------------- browser (CDP, optional)
+_CDP: dict = {"ws": None, "url": None, "id": 0}
+
+
+def _cdp_targets(port: int = 9222) -> list[dict]:
+    """Debuggable Chrome/Edge pages (browser must run with --remote-debugging-port)."""
+    import urllib.request
+    with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json", timeout=3) as r:
+        data = json.loads(r.read().decode())
+    return [t for t in data if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+
+
+def _cdp_close() -> None:
+    with contextlib.suppress(Exception):
+        if _CDP["ws"] is not None:
+            _CDP["ws"].close()
+    _CDP["ws"] = None
+    _CDP["url"] = None
+
+
+def _cdp_connect(url: str = None, port: int = 9222) -> None:
+    if _CDP["ws"] is not None and (url is None or url == _CDP["url"]):
+        return
+    if url is None:
+        targets = _cdp_targets(port)
+        if not targets:
+            raise RuntimeError(f"koi debuggable page nahi mila (Chrome --remote-debugging-port={port} ke saath chalao)")
+        url = targets[0]["webSocketDebuggerUrl"]
+    import websocket
+    _cdp_close()
+    _CDP["ws"] = websocket.create_connection(url, timeout=10)
+    _CDP["url"] = url
+
+
+def _cdp_call(method: str, params: dict = None, timeout: float = 10.0) -> dict:
+    """One CDP request -> result (events with no id are skipped)."""
+    if not _probe("websocket"):
+        raise RuntimeError("websocket-client not installed (pip install websocket-client)")
+    _cdp_connect()
+    _CDP["id"] += 1
+    mid = _CDP["id"]
+    _CDP["ws"].send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+    end = time.time() + timeout
+    while time.time() < end:
+        msg = json.loads(_CDP["ws"].recv())
+        if msg.get("id") == mid:
+            if "error" in msg:
+                raise RuntimeError(str(msg["error"].get("message", msg["error"])))
+            return msg.get("result", {})
+    raise RuntimeError(f"CDP timeout: {method}")
+
+
+def browser_tabs(port: int = 9222):
+    """List open browser tabs (Chrome/Edge with remote debugging)."""
+    guard_look()
+    try:
+        tabs = _cdp_targets(port)
+    except Exception as e:
+        return None, f"browser error: {e}"
+    return None, "\n".join(f"{i}: {t.get('title')} - {t.get('url')}" for i, t in enumerate(tabs)) or "no tabs"
+
+
+def browser_open(url: str, port: int = 9222):
+    """Open a URL in the connected browser tab."""
+    guard_look()
+    try:
+        _cdp_connect(port=port)
+        _cdp_call("Page.navigate", {"url": url})
+        time.sleep(0.5)
+        title = _cdp_call("Runtime.evaluate", {"expression": "document.title", "returnByValue": True})
+        return None, f"opened {url} -> {title.get('result', {}).get('value')}"
+    except Exception as e:
+        return None, f"browser error: {e}"
+
+
+def browser_eval(js: str):
+    """Run JavaScript in the page and return the value."""
+    guard_look()
+    try:
+        res = _cdp_call("Runtime.evaluate", {"expression": js, "returnByValue": True, "awaitPromise": True})
+        val = res.get("result", {}).get("value")
+        return None, (val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))[:4000]
+    except Exception as e:
+        return None, f"browser error: {e}"
+
+
+def browser_text():
+    """Read the visible text of the page."""
+    guard_look()
+    try:
+        res = _cdp_call("Runtime.evaluate", {
+            "expression": "document.body ? document.body.innerText.slice(0, 4000) : ''",
+            "returnByValue": True,
+        })
+        return None, str(res.get("result", {}).get("value", ""))[:4000]
+    except Exception as e:
+        return None, f"browser error: {e}"
+
+
+def browser_click(selector: str):
+    """Click an element by CSS selector."""
+    sel = json.dumps(selector)
+    return browser_eval(
+        f"(() => {{ const el = document.querySelector({sel}); if (!el) return 'NOT FOUND';"
+        " el.click(); return 'clicked ' + el.tagName; })()"
+    )
+
+
+def browser_type(selector: str, text: str):
+    """Set an input's value and fire input/change events."""
+    sel, txt = json.dumps(selector), json.dumps(text)
+    return browser_eval(
+        f"(() => {{ const el = document.querySelector({sel}); if (!el) return 'NOT FOUND';"
+        f" el.focus(); el.value = {txt};"
+        " el.dispatchEvent(new Event('input', {bubbles: true}));"
+        " el.dispatchEvent(new Event('change', {bubbles: true})); return 'typed'; })()"
+    )
+
+
+def browser_screenshot():
+    """Screenshot the page (not the desktop)."""
+    guard_look()
+    try:
+        res = _cdp_call("Page.captureScreenshot", {"format": "jpeg", "quality": int(CFG.get("image_quality", 80))})
+        import base64 as _b64
+        img = _pil().open(io.BytesIO(_b64.b64decode(res.get("data", "")))).convert("RGB")
+        return img, f"browser screenshot {img.width}x{img.height}"
+    except Exception as e:
+        return None, f"browser error: {e}"
+
+
+def browser_close():
+    """Close the CDP connection."""
+    guard_look()
+    _cdp_close()
+    return None, "browser connection closed"
+
+
+def lease(owner: str = "", scope: str = "input", ttl: float = 60.0):
+    """Claim control of a scope (e.g. 'input') so two agents do not fight."""
+    who = (owner or _owner()).strip()
+    now = time.time()
+    data = {k: v for k, v in _leases_read().items() if float(v.get("expires", 0)) > now}
+    cur = data.get(scope)
+    if cur and cur.get("owner") != who:
+        return None, f"LEASE BUSY: '{scope}' held by {cur['owner']} for {round(cur['expires'] - now)}s more"
+    data[scope] = {"owner": who, "expires": now + float(ttl), "pid": os.getpid()}
+    _leases_write(data)
+    return None, f"lease '{scope}' -> {who} ({round(float(ttl))}s)"
+
+
+def lease_release(owner: str = "", scope: str = "input"):
+    """Release a lease you own."""
+    who = (owner or _owner()).strip()
+    data = _leases_read()
+    if scope in data and data[scope].get("owner") != who:
+        return None, f"not your lease ({data[scope].get('owner')})"
+    data.pop(scope, None)
+    _leases_write(data)
+    return None, f"lease '{scope}' released"
+
+
+def leases():
+    """List active (non-expired) leases."""
+    guard_look()
+    now = time.time()
+    live = {k: v for k, v in _leases_read().items() if float(v.get("expires", 0)) > now}
+    return None, json.dumps(live, indent=2) if live else "no active leases"
+
+
+def trace(n: int = 30):
+    """Human-readable tail of the events log (actions + approvals)."""
+    guard_look()
+    if not EVENTS_PATH.exists():
+        return None, "no events yet"
+    from collections import deque
+    with open(EVENTS_PATH, errors="replace") as f:
+        lines = list(deque(f, maxlen=max(1, int(n))))
+    out = []
+    for line in lines:
+        with contextlib.suppress(Exception):
+            e = json.loads(line)
+            ts = time.strftime("%H:%M:%S", time.localtime(e.get("t", 0)))
+            if "action" in e:
+                ch = e.get("changed")
+                out.append(f"{ts} {e['action']}" + (f" changed={ch}%" if ch is not None else ""))
+            elif "approval" in e:
+                out.append(f"{ts} approval {e['approval']}: {str(e.get('question', ''))[:80]}")
+    return None, "\n".join(out) if out else "no events yet"
+
+
 def clip_get():
     guard()
     try:
@@ -1817,6 +2085,30 @@ def status():
 
 
 APPROVALS_FILE = Path.home() / ".agentseeai_approvals.json"
+LEASES_FILE = Path.home() / ".agentseeai_leases.json"
+
+
+def _owner() -> str:
+    return (os.environ.get("AGENTSEEAI_OWNER") or "local").strip()
+
+
+def _leases_read() -> dict[str, dict]:
+    try:
+        with open(LEASES_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _leases_write(data: dict[str, dict]) -> None:
+    try:
+        tmp = LEASES_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, LEASES_FILE)
+    except Exception:
+        pass
 
 
 def _approvals_read() -> dict[str, dict]:
@@ -1886,16 +2178,21 @@ CLI_NAMES = {
     "find_image": find_image, "pixel": pixel, "find_color": find_color,
     "tree": elements, "elements": elements,
     "windows": windows, "focus": focus, "open_app": open_app, "window": window_action,
+    "browser_tabs": browser_tabs, "browser_open": browser_open, "browser_eval": browser_eval,
+    "browser_text": browser_text, "browser_click": browser_click, "browser_type": browser_type,
+    "browser_screenshot": browser_screenshot, "browser_close": browser_close,
     "clip_get": clip_get, "clip_set": clip_set, "screens": screens, "set_screen": set_screen,
     "status": status, "ask_approval": ask_approval,
+    "lease": lease, "lease_release": lease_release, "leases": leases, "trace": trace,
 }
 
 
-def execute_steps(steps: list[dict]) -> tuple[Any | None, str]:
+def execute_steps(steps: list[dict], progress=None) -> tuple[Any | None, str]:
     """Batch runner: [{cmd, args, kwargs, no_look}] — ek process, ek journey.
 
     har step me no_look:true ho to screenshot skip (ms-level chain),
     aakhri step ya jo chahe wo full look karta hai.
+    progress: optional callback(step_no, total, message) for MCP progress.
     """
     guard()
     msgs = []
@@ -1920,6 +2217,9 @@ def execute_steps(steps: list[dict]) -> tuple[Any | None, str]:
         except Exception as e:
             msgs.append(f"{i + 1}. {cmd}: ERROR {e}")
             return img, "ERROR\n" + "\n".join(msgs)
+        if progress is not None:
+            with contextlib.suppress(Exception):
+                progress(i + 1, len(steps), cmd)
     if img is not None:
         pass  # aakhri img wapas
     else:
@@ -1927,7 +2227,7 @@ def execute_steps(steps: list[dict]) -> tuple[Any | None, str]:
     return img, "\n".join(msgs)
 
 
-def do(steps: str):
+def do(steps: str, progress=None):
     """MCP/CLI batch tool — JSON string of steps (bad input -> ValueError).
 
     Parse pehle, guard baad me: bad JSON pe clean error milta hai bina GUI
@@ -1941,7 +2241,7 @@ def do(steps: str):
         raise ValueError("steps must be a JSON array")
     if not parsed:
         raise ValueError("no steps (empty batch)")
-    return execute_steps(parsed)
+    return execute_steps(parsed, progress=progress)
 
 
 TOKEN = os.environ.get("AGENTSEEAI_TOKEN") or secrets.token_urlsafe(16)
@@ -2434,6 +2734,8 @@ def _schema_for(fn) -> dict:
     props: dict[str, dict] = {}
     required = []
     for name, p in inspect.signature(fn).parameters.items():
+        if name == "progress":  # internal hook, not part of the MCP schema
+            continue
         ann = p.annotation
         t = "string"
         if ann is int or ann is float:
@@ -2451,8 +2753,10 @@ def _schema_for(fn) -> dict:
 _MCP_TOOLS = ["screenshot", "click", "move", "drag", "scroll", "hscroll", "type_text", "key", "hold_key",
               "mouse_down", "mouse_up", "cursor_position", "wait_change", "wait_for_text", "zoom", "record", "burst",
               "read_screen", "find_text", "click_text", "click_element", "uia", "find_image", "pixel", "find_color",
-              "elements", "windows", "focus", "open_app", "window", "clip_get", "clip_set", "screens", "set_screen",
-              "status", "ask_approval", "do"]
+              "elements", "windows", "focus", "open_app", "window",
+              "browser_tabs", "browser_open", "browser_eval", "browser_text", "browser_click", "browser_type",
+              "browser_screenshot", "browser_close", "clip_get", "clip_set", "screens", "set_screen",
+              "status", "ask_approval", "lease", "lease_release", "leases", "do"]
 
 
 def _enabled_mcp_tools() -> list[str]:
@@ -2471,11 +2775,31 @@ def _mcp_tool_entry(name: str) -> dict:
     return {"name": name, "description": desc, "inputSchema": _schema_for(fn)}
 
 
-def _mcp_call(name: str, arguments: dict) -> dict:
+SCREENSHOT_URI = "agentseeai://screenshot/latest"
+_LAST_SHOT: dict = {"data": None, "mime": "image/jpeg"}
+
+
+def _progress(token, value, total=None, message=None) -> None:
+    """MCP progress notification (only when the client sent a progressToken)."""
+    if token is None:
+        return
+    params = {"progressToken": token, "progress": value}
+    if total is not None:
+        params["total"] = total
+    if message:
+        params["message"] = message
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}) + "\n")
+    sys.stdout.flush()
+
+
+def _mcp_call(name: str, arguments: dict, progress_token=None) -> dict:
     import base64 as _b64
     fn = do if name == "do" else CLI_NAMES.get(name)
     if fn is None:
         return {"content": [{"type": "text", "text": f"unknown tool: {name}"}], "isError": True}
+    if progress_token is not None and name == "do":
+        arguments = dict(arguments)
+        arguments["progress"] = lambda v, t, m=None: _progress(progress_token, v, t, m)
     try:
         img, msg = fn(**arguments)
     except Exception as e:
@@ -2485,7 +2809,11 @@ def _mcp_call(name: str, arguments: dict) -> dict:
     content = [{"type": "text", "text": str(msg)}]
     if img is not None:
         data, mime = encode_img(img)
-        content.append({"type": "image", "data": _b64.b64encode(data).decode(), "mimeType": mime})
+        _LAST_SHOT["data"], _LAST_SHOT["mime"] = data, mime
+        if str(CFG.get("image_delivery", "inline")).lower() == "resource":
+            content.append({"type": "resource_link", "uri": SCREENSHOT_URI, "name": "screenshot", "mimeType": mime})
+        else:
+            content.append({"type": "image", "data": _b64.b64encode(data).decode(), "mimeType": mime})
     result: dict = {"content": content}
     if name == "do" and str(msg).startswith("ERROR"):
         result["isError"] = True
@@ -2532,7 +2860,7 @@ def run_mcp():
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
             result = {
                 "protocolVersion": req_ver if req_ver in supported else "2026-07-28",
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "agentseeai", "version": VERSION},
             }
             out.write(_rpc_result(rid, result))
@@ -2544,7 +2872,22 @@ def run_mcp():
             out.write(_rpc_result(rid, {"tools": [_mcp_tool_entry(n) for n in _enabled_mcp_tools()]}))
         elif method == "tools/call":
             params = req.get("params") or {}
-            out.write(_rpc_result(rid, _mcp_call(params.get("name", ""), params.get("arguments") or {})))
+            token = (params.get("_meta") or {}).get("progressToken")
+            out.write(_rpc_result(rid, _mcp_call(params.get("name", ""), params.get("arguments") or {}, progress_token=token)))
+        elif method == "resources/list":
+            out.write(_rpc_result(rid, {"resources": [
+                {"uri": SCREENSHOT_URI, "name": "Latest screenshot", "mimeType": _LAST_SHOT["mime"]},
+            ]}))
+        elif method == "resources/read":
+            uri = (req.get("params") or {}).get("uri")
+            if uri != SCREENSHOT_URI or _LAST_SHOT["data"] is None:
+                out.write(_rpc_error(rid, -32602, f"resource not found: {uri}"))
+            else:
+                import base64 as _b64
+                out.write(_rpc_result(rid, {"contents": [{
+                    "uri": uri, "mimeType": _LAST_SHOT["mime"],
+                    "blob": _b64.b64encode(_LAST_SHOT["data"]).decode(),
+                }]}))
         elif rid is not None:
             out.write(_rpc_error(rid, -32601, f"method not found: {method}"))
         out.flush()
@@ -2563,7 +2906,8 @@ def doctor():
         "has_pillow": _probe("PIL"),
         "has_pyperclip": _probe("pyperclip"),
         "has_ocr_tess": _probe("pytesseract"),
-        "has_ocr_rapid": _OCR._load_rapid() or _probe("rapidocr"),
+        "has_ocr_rapid": _probe("rapidocr") or _probe("rapidocr_onnxruntime"),
+        "has_ocr_windows": sys.platform == "win32" and _probe("winsdk"),
         "ocr_engine_picked": _OCR._pick(),
         "has_cv2": _probe("cv2"),
         "has_ax": bool(ax_tree() and ax_tree()[0].role != "error"),
