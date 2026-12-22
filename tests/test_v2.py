@@ -1,5 +1,6 @@
 """agentseeai v2 headless test-suite (koi display/pyautogui nahi chahiye)."""
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -265,7 +266,8 @@ def test_mcp_tool_entry():
 
 
 # ---------------------------------------------------------------- CLI guard paths
-def test_run_cli_local_when_server_down(monkeypatch, fake_desktop):
+def test_run_cli_local_when_server_down(monkeypatch, fake_desktop, tmp_path):
+    monkeypatch.setattr(A, "SHOT_DIR", tmp_path / "shots")
     monkeypatch.setattr(A, "fast_server_alive", lambda port=None, timeout=0.25: False)
     monkeypatch.setattr(A, "check_rate_limit", lambda: None)
     A.CFG["settle_ms"] = 0
@@ -299,3 +301,114 @@ def test_require_confirm_approved_runs(fake_desktop, monkeypatch):
 def test_do_tool_in_cli_names_registry():
     # 'do' khud CLI se chalta hai
     assert A.do.__name__ == "do"
+
+
+# ---------------------------------------------------------------- v2.3: ephemeral / speed
+def _wait_until(pred, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_encode_img_jpeg_and_png():
+    import PIL.Image
+    img = PIL.Image.new("RGB", (32, 32), (1, 2, 3))
+    data, mime = A.encode_img(img)
+    assert mime == "image/jpeg" and data[:2] == b"\xff\xd8"
+    A.CFG["image_format"] = "png"
+    try:
+        data, mime = A.encode_img(img)
+        assert mime == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n"
+    finally:
+        A.CFG["image_format"] = "jpeg"
+
+
+def test_ephemeral_shot_single_file(monkeypatch, tmp_path):
+    import PIL.Image
+    monkeypatch.setattr(A, "SHOT_DIR", tmp_path / "shots")
+    p1 = A._save_shot(PIL.Image.new("RGB", (64, 48), (255, 0, 0)))
+    p2 = A._save_shot(PIL.Image.new("RGB", (64, 48), (0, 255, 0)))
+    assert p1 and p2 and p1.name == p2.name
+    assert len(list((tmp_path / "shots").glob("last.*"))) == 1
+    # TTL sweeper deletes old files
+    old = tmp_path / "shots" / "old.png"
+    old.write_bytes(b"x")
+    past = time.time() - 999
+    os.utime(old, (past, past))
+    A._sweep_shots()
+    assert not old.exists()
+    assert p2.exists()
+    # explicit clean removes everything
+    assert "cleaned" in A.clean_shots()
+    assert list((tmp_path / "shots").glob("*")) == []
+
+
+def test_save_shot_bytes_detects_jpeg(monkeypatch, tmp_path):
+    import PIL.Image
+    monkeypatch.setattr(A, "SHOT_DIR", tmp_path / "shots")
+    data, _ = A.encode_img(PIL.Image.new("RGB", (8, 8)))
+    path = A._save_shot_bytes(data)
+    assert path is not None and path.suffix == ".jpg"
+
+
+def test_capture_ring(monkeypatch):
+    import PIL.Image
+    n = {"i": 0}
+
+    def fake_grab(region=None):
+        n["i"] += 1
+        return PIL.Image.new("RGB", (320, 200), (n["i"] % 255, 0, 0))
+
+    monkeypatch.setattr(A._E, "grab", fake_grab)
+    A._E.stop_ring()
+    assert _wait_until(lambda: not A._E._ring_on)
+    assert A._E.start_ring()
+    try:
+        assert _wait_until(lambda: A._E._img is not None)
+        img = A._E.frame()
+        assert img is A._E._img
+        assert n["i"] >= 1
+    finally:
+        A._E.stop_ring()
+    assert _wait_until(lambda: not A._E._ring_on)
+
+
+def test_capture_ring_idles_out(monkeypatch):
+    import PIL.Image
+    monkeypatch.setattr(A._E, "grab", lambda region=None: PIL.Image.new("RGB", (64, 48)))
+    A._E.stop_ring()
+    assert _wait_until(lambda: not A._E._ring_on)
+    monkeypatch.setitem(A.CFG, "capture_idle_s", 0.05)
+    try:
+        assert A._E.start_ring()
+        assert _wait_until(lambda: not A._E._ring_on)
+    finally:
+        A._E.stop_ring()
+
+
+def test_changed_regions():
+    import PIL.Image
+    saved = A._prev[0]
+    try:
+        A._prev[0] = A._E.thumb(PIL.Image.new("RGB", (1280, 800), (0, 0, 0)))
+        regs = A._E.changed_regions(PIL.Image.new("RGB", (1280, 800), (255, 255, 255)))
+        assert regs and all(r[2] > 0 and r[3] > 0 for r in regs)
+        white = PIL.Image.new("RGB", (1280, 800), (255, 255, 255))
+        A._prev[0] = A._E.thumb(white)
+        assert A._E.changed_regions(white) == []
+    finally:
+        A._prev[0] = saved
+
+
+def test_event_log_rotation(monkeypatch, tmp_path):
+    events = tmp_path / "events.jsonl"
+    monkeypatch.setattr(A, "EVENTS_PATH", events)
+    monkeypatch.setitem(A.CFG, "events_max_bytes", 50)
+    for i in range(20):
+        A._event_append({"i": i})
+    assert events.exists()
+    assert events.with_suffix(".jsonl.1").exists()
+    assert events.stat().st_size < 100

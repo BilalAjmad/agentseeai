@@ -72,6 +72,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,17 @@ DEFAULT_CONFIG = {
     "mouse_pause_wait": 1.5,
     "events_path": str(Path.home() / ".agentseeai_events.jsonl"),
     "open_app_adaptive": True,    # window change ka wait (fixed 1s nahi)
+    # --- v2.3: ephemeral frames / capture ring ---
+    "image_format": "jpeg",       # jpeg | png (inline MCP image + saved screenshot)
+    "image_quality": 80,         # jpeg quality for agent images
+    "capture_ring": True,         # background capture thread in serve/mcp/view
+    "capture_fps": 30,            # ring ka max capture rate
+    "capture_idle_s": 10,         # koi read na ho to ring itne second baad band
+    "ring_max_age_ms": 400,       # fresh look ke liye acceptable frame age
+    "shot_ttl_s": 120,            # screenshot file auto-delete age
+    "events_max_bytes": 5242880,  # events jsonl rotate size
+    "tool_profile": "full",       # full | minimal (kam tools = kam context)
+    "no_effect_threshold": 0.05,  # changed % isse kam = "no visible effect" warning
 }
 CFG: dict[str, Any] = DEFAULT_CONFIG.copy()
 if CONFIG_PATH.exists():
@@ -126,13 +138,15 @@ PORT = int(os.environ.get("AGENTSEEAI_PORT", CFG["port"]))
 FAST_PORT = int(os.environ.get("AGENTSEEAI_FAST_PORT", CFG["fast_port"]))
 STOP_FILE = Path.home() / ".agentseeai_stop"
 EVENTS_PATH = Path(CFG["events_path"])
+SHOT_DIR = Path(tempfile.gettempdir()) / "agentseeai"  # ephemeral screenshots (auto-cleaned)
 MONITOR_IDX = CFG["monitor"]
 
 logging.basicConfig(
     level=logging.INFO if CFG["log_actions"] else logging.WARNING,
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=[
-        logging.FileHandler(CFG["log_path"]) if CFG["log_path"] else logging.NullHandler(),
+        RotatingFileHandler(CFG["log_path"], maxBytes=5 * 1024 * 1024, backupCount=1)
+        if CFG["log_path"] else logging.NullHandler(),
         logging.StreamHandler(sys.stderr),
     ],
 )
@@ -243,6 +257,18 @@ def _hash_bytes(data: bytes) -> str:
 
 _SENSITIVE = {"type_text", "clip_set", "type", "clip"}
 
+def _event_append(obj: dict) -> None:
+    """Append one events line, rotating the file when it gets too big."""
+    try:
+        max_bytes = int(CFG.get("events_max_bytes", 5 * 1024 * 1024))
+        if EVENTS_PATH.exists() and EVENTS_PATH.stat().st_size > max_bytes:
+            os.replace(EVENTS_PATH, EVENTS_PATH.with_suffix(EVENTS_PATH.suffix + ".1"))
+        with open(EVENTS_PATH, "a") as f:
+            f.write(json.dumps(obj) + "\n")
+    except Exception:
+        pass
+
+
 def log_action(action, params, result, changed=None):
     safe_params = "[redacted]" if action in _SENSITIVE else params
     entry = {"t": time.time(), "action": action, "params": safe_params, "result": (result or "")[:200]}
@@ -251,11 +277,7 @@ def log_action(action, params, result, changed=None):
         del _session_log[:-500]
     if CFG["log_actions"]:
         log.info(f"{action}({safe_params}) -> {str(result)[:120]}")
-    try:
-        with open(EVENTS_PATH, "a") as f:
-            f.write(json.dumps({"t": entry["t"], "action": action, "changed": changed}) + "\n")
-    except Exception:
-        pass
+    _event_append({"t": entry["t"], "action": action, "changed": changed})
 
 
 
@@ -299,6 +321,11 @@ class FrameEngine:
         self._mon_idx = None
         self._out = [0, 0]           # scaled size (v1 compat global)
         self._mon_bounds = (0, 0, 1280, 800)  # (left, top, width, height) of captured monitor
+        # v2.3 capture ring: one writer thread keeps the latest frame, reads are instant
+        self._ring_on = False
+        self._ring_thread = None
+        self._ring_stop = threading.Event()
+        self._last_read = 0.0
 
     # -- mss lifecycle ---------------------------------------------------
     def _grabber(self):
@@ -351,9 +378,77 @@ class FrameEngine:
                 raw_img = PIL.new("RGB", (1280, 800), (0, 0, 0))
         return raw_img
 
+    # -- capture ring (v2.3) -------------------------------------------------
+    def _ring_loop(self):
+        """One writer: capture continuously, keep only the latest frame."""
+        interval = 1.0 / max(1.0, float(CFG.get("capture_fps", 30)))
+        idle = float(CFG.get("capture_idle_s", 10))
+        try:
+            while not self._ring_stop.is_set():
+                t0 = time.time()
+                try:
+                    raw = self.grab()
+                    w = min(MAXW, raw.width)
+                    img = raw.resize((w, round(raw.height * w / raw.width)))
+                    with _lock:
+                        self._img = img
+                        self._raw = raw
+                        self._ts = time.time()
+                        self._out[:] = [img.width, img.height]
+                except Exception:
+                    time.sleep(0.1)
+                if time.time() - self._last_read > idle:
+                    break
+                dt = time.time() - t0
+                if dt < interval:
+                    time.sleep(interval - dt)
+        finally:
+            self._reset()
+            with _lock:
+                self._ring_on = False
+
+    def start_ring(self) -> bool:
+        """Start the background capture thread (False if disabled or already on)."""
+        if not CFG.get("capture_ring", True) or self._ring_on:
+            return False
+        self._ring_on = True
+        self._ring_stop.clear()
+        self._last_read = time.time()
+        self._ring_thread = threading.Thread(target=self._ring_loop, daemon=True, name="agentseeai-capture")
+        self._ring_thread.start()
+        return True
+
+    def stop_ring(self) -> None:
+        self._ring_stop.set()
+
+    def wait_frame(self, after: float = 0.0, timeout: float = 2.0):
+        """Ring mode: newest frame captured at/after `after` (proof the action was seen)."""
+        if not self._ring_on:
+            return self._direct_frame(fresh=True)
+        self._last_read = time.time()
+        end = time.time() + timeout
+        img = None
+        while time.time() < end:
+            with _lock:
+                img, ts = self._img, self._ts
+            if img is not None and ts >= after:
+                return img
+            time.sleep(0.005)
+        return img if img is not None else self._direct_frame(fresh=True)
+
     # -- cached scaled frame -----------------------------------------------
     def frame(self, fresh: bool = False, max_age_ms: float | None = None, monitor_idx=None):
-        """Scaled (<= MAXW) frame. TTL-cache reads; fresh=True forces grab."""
+        """Scaled (<= MAXW) frame. Ring latest if running, else TTL cache / grab."""
+        if self._ring_on:
+            self._last_read = time.time()
+            if not fresh and self._img is not None:
+                return self._img
+            if fresh:
+                age = float(CFG.get("ring_max_age_ms", 400)) / 1000.0
+                return self.wait_frame(after=time.time() - age)
+        return self._direct_frame(fresh=fresh, max_age_ms=max_age_ms, monitor_idx=monitor_idx)
+
+    def _direct_frame(self, fresh: bool = False, max_age_ms: float | None = None, monitor_idx=None):
         with _lock:
             ttl = CFG.get("frame_ttl_ms", 250) if max_age_ms is None else max_age_ms
             stale_mon = monitor_idx is not None and self._mon_idx is not None and monitor_idx != self._mon_idx
@@ -395,6 +490,32 @@ class FrameEngine:
                 _prev[0] = t
         return round(pct, 1)
 
+    def changed_regions(self, img, grid: int = 16, min_ratio: float = 0.08):
+        """Rough changed cells vs the previous look, in scaled image coords.
+
+        Cheap on purpose: compares the 160x90 thumbnails, not full images.
+        """
+        t, p = self.thumb(img), _prev[0]
+        if p is None or len(p) != len(t):
+            return []
+        tw, th = 160, 90
+        cw, ch = tw // grid, th // grid
+        if cw < 1 or ch < 1:
+            return []
+        sx, sy = img.width / tw, img.height / th
+        regions = []
+        for gy in range(grid):
+            for gx in range(grid):
+                diff = 0
+                for yy in range(gy * ch, (gy + 1) * ch):
+                    row = yy * tw
+                    for xx in range(gx * cw, (gx + 1) * cw):
+                        i = row + xx
+                        diff += abs(t[i] - p[i])
+                if diff / (cw * ch * 255) >= min_ratio:
+                    regions.append((round(gx * cw * sx), round(gy * ch * sy), round(cw * sx), round(ch * sy)))
+        return regions
+
 
 _E = FrameEngine()
 
@@ -416,6 +537,13 @@ def encode(img, fmt="PNG", **kw):
     b = io.BytesIO()
     img.save(b, fmt, **kw)
     return b.getvalue()
+
+
+def encode_img(img):
+    """Encode a frame for delivery: (bytes, mimeType). JPEG is ~19x faster than PNG."""
+    if str(CFG.get("image_format", "jpeg")).lower() in ("jpg", "jpeg"):
+        return encode(img, "JPEG", quality=int(CFG.get("image_quality", 80))), "image/jpeg"
+    return encode(img, "PNG"), "image/png"
 
 
 # ---------------------------------------------------------------- OCR engine
@@ -941,6 +1069,7 @@ def act(fn, settle=None, no_look: bool = False):
         if ": approved" not in str(amsg).lower():
             raise RuntimeError(f"Action not confirmed by human ({amsg}).")
     _E.invalidate()  # action screen badal deta hai — purani image jhoot bolegi
+    t_action = time.time()
     fn()
     pag = _pyautogui()
     p = pag.position()
@@ -948,11 +1077,15 @@ def act(fn, settle=None, no_look: bool = False):
     s = settle if settle is not None else CFG.get("settle_ms", 120)
     if s:
         time.sleep(s / 1000.0)
+    took_ms = round((time.time() - t_action) * 1000.0, 1)
     if no_look:
-        return None, "done (fast, no screenshot)"
-    img = _E.frame(fresh=True)
+        return None, f"done (fast, no screenshot) [{took_ms} ms]"
+    img = _E.wait_frame(after=t_action) if _E._ring_on else _E.frame(fresh=True)
+    regions = _E.changed_regions(img)
     pct = _E.change(img)
-    return img, f"done. screen changed {pct}%. image {img.width}x{img.height}"
+    where = f" regions {regions[:4]}" if regions else ""
+    warn = " NO visible effect - check if it worked." if pct < float(CFG.get("no_effect_threshold", 0.05)) else ""
+    return img, f"done. screen changed {pct}%. image {img.width}x{img.height}{where}. {took_ms} ms.{warn}"
 
 
 # ---------------------------------------------------------------- hands (v1 API + speed)
@@ -1571,11 +1704,7 @@ def ask_approval(question: str, timeout: float = 60.0):
     pending = _approvals_read()
     pending[aid] = dict(entry)
     _approvals_write(pending)
-    try:
-        with open(EVENTS_PATH, "a") as f:
-            f.write(json.dumps({"t": time.time(), "approval": aid, "question": question}) + "\n")
-    except Exception:
-        pass
+    _event_append({"t": time.time(), "approval": aid, "question": question})
     end = time.time() + float(timeout)
     answer = None
     while time.time() < end:
@@ -1871,7 +2000,9 @@ def _fast_dispatch(req: dict) -> dict:
         out: dict = {"ok": not str(msg).startswith("ERROR"), "msg": str(msg)}
         if img is not None and req.get("want_img"):
             import base64 as _b64
-            out["img_b64_png"] = _b64.b64encode(encode(img, "PNG")).decode()
+            data, mime = encode_img(img)
+            out["img_b64"] = _b64.b64encode(data).decode()
+            out["img_mime"] = mime
         return out
     fn = CLI_NAMES.get(cmd)
     if fn is None:
@@ -1940,6 +2071,7 @@ def cmd_serve(argv: list[str]):
     if fast_server_alive(port):
         print(f"fast server already running on 127.0.0.1:{port}")
         return 0
+    _E.start_ring()
     _serve_mode[0] = True
     try:
         start_fast_server(port)
@@ -1993,15 +2125,80 @@ def coerce_args(fn, argv_list: list[str]) -> list:
     return args
 
 
+def _sweep_shots(max_age_s: float | None = None) -> None:
+    """Delete screenshot files older than the TTL (called on every save)."""
+    max_age = float(CFG.get("shot_ttl_s", 120)) if max_age_s is None else max_age_s
+    now = time.time()
+    with contextlib.suppress(Exception):
+        for p in SHOT_DIR.glob("*"):
+            with contextlib.suppress(Exception):
+                if p.is_file() and now - p.stat().st_mtime > max_age:
+                    p.unlink()
+
+
+def _shot_path(ext: str) -> Path:
+    return SHOT_DIR / f"last.{ext}"
+
+
+def _drop_old_shots() -> None:
+    with contextlib.suppress(Exception):
+        for old in SHOT_DIR.glob("last.*"):
+            with contextlib.suppress(FileNotFoundError):
+                old.unlink()
+
+
+def _prepare_shot_dir() -> None:
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(Exception):
+        os.chmod(SHOT_DIR, 0o700)
+
+
+def _save_shot(img) -> Path | None:
+    """Save one frame, replacing the previous one. Never grows on disk."""
+    try:
+        _prepare_shot_dir()
+        _sweep_shots()
+        _drop_old_shots()
+        data, mime = encode_img(img)
+        path = _shot_path("jpg" if mime == "image/jpeg" else "png")
+        path.write_bytes(data)
+        with contextlib.suppress(Exception):
+            os.chmod(path, 0o600)
+        return path
+    except Exception:
+        return None
+
+
+def _save_shot_bytes(data: bytes) -> Path | None:
+    try:
+        _prepare_shot_dir()
+        _sweep_shots()
+        _drop_old_shots()
+        path = _shot_path("jpg" if data[:2] == b"\xff\xd8" else "png")
+        path.write_bytes(data)
+        with contextlib.suppress(Exception):
+            os.chmod(path, 0o600)
+        return path
+    except Exception:
+        return None
+
+
+def clean_shots() -> str:
+    n = 0
+    with contextlib.suppress(Exception):
+        for p in SHOT_DIR.glob("*"):
+            with contextlib.suppress(Exception):
+                p.unlink()
+                n += 1
+    return f"cleaned {n} screenshot file(s) from {SHOT_DIR}"
+
+
 def _print_result(img, msg) -> None:
     print(msg)
     if img is not None:
-        path = os.path.join(tempfile.gettempdir(), "agentseeai_last.png")
-        try:
-            img.save(path)
+        path = _save_shot(img)
+        if path:
             print("screenshot:", path)
-        except Exception:
-            pass
 
 
 def run_cli(argv):
@@ -2020,6 +2217,7 @@ def run_cli(argv):
         run_mcp()
         return 0
     if cmd == "view":
+        _E.start_ring()
         start_viewer()
         with contextlib.suppress(KeyboardInterrupt):
             threading.Event().wait()
@@ -2037,12 +2235,15 @@ def run_cli(argv):
         return doctor()
     if cmd == "bench":
         return bench()
+    if cmd == "clean":
+        print(clean_shots())
+        return 0
     if cmd == "version":
         print(f"agentseeai {VERSION} ({BUILD_DATE})")
         return 0
     if cmd not in CLI_NAMES and cmd != "do":
         print(f"unknown command: {cmd}")
-        print("commands:", ", ".join(sorted(set(CLI_NAMES) | {"mcp", "serve", "view", "events", "doctor", "bench", "do", "server-stop"})))
+        print("commands:", ", ".join(sorted(set(CLI_NAMES) | {"mcp", "serve", "view", "events", "doctor", "bench", "clean", "do", "server-stop"})))
         return 1
 
     # ---- v2 FAST PATH: running server pe forward (no process startup) ----
@@ -2055,15 +2256,11 @@ def run_cli(argv):
         if resp is not None:
             import base64 as _b64
             print(resp.get("msg", ""))
-            img_b64 = resp.get("img_b64_png")
+            img_b64 = resp.get("img_b64") or resp.get("img_b64_png")
             if img_b64:
-                path = os.path.join(tempfile.gettempdir(), "agentseeai_last.png")
-                try:
-                    with open(path, "wb") as f:
-                        f.write(_b64.b64decode(img_b64))
+                path = _save_shot_bytes(_b64.b64decode(img_b64))
+                if path:
                     print("screenshot:", path)
-                except Exception:
-                    pass
             print(f"[fast {resp.get('ms', '?')} ms]")
             return 0 if resp.get("ok") else 1
         print("[--] server gayab ho gaya — local mode me chal raha hoon")
@@ -2112,6 +2309,15 @@ _MCP_TOOLS = ["screenshot", "click", "move", "drag", "scroll", "hscroll", "type_
               "status", "ask_approval", "do"]
 
 
+def _enabled_mcp_tools() -> list[str]:
+    """Tool profile: 'minimal' saves context, 'full' exposes everything."""
+    prof = str(os.environ.get("AGENTSEEAI_TOOL_PROFILE") or CFG.get("tool_profile", "full")).lower()
+    if prof == "minimal":
+        keep = {"screenshot", "click", "type_text", "key", "wait_change", "find_text", "click_text", "do", "status"}
+        return [n for n in _MCP_TOOLS if n in keep]
+    return list(_MCP_TOOLS)
+
+
 def _mcp_tool_entry(name: str) -> dict:
     fn = do if name == "do" else CLI_NAMES[name]
     doc = (fn.__doc__ or "").strip().splitlines()
@@ -2132,7 +2338,8 @@ def _mcp_call(name: str, arguments: dict) -> dict:
         log_action(name, arguments, msg, changed=_extract_changed(msg))
     content = [{"type": "text", "text": str(msg)}]
     if img is not None:
-        content.append({"type": "image", "data": _b64.b64encode(encode(img, "PNG")).decode(), "mimeType": "image/png"})
+        data, mime = encode_img(img)
+        content.append({"type": "image", "data": _b64.b64encode(data).decode(), "mimeType": mime})
     result: dict = {"content": content}
     if name == "do" and str(msg).startswith("ERROR"):
         result["isError"] = True
@@ -2152,6 +2359,7 @@ def run_mcp():
 
     v1 me ye SDK pe depend karta tha; v2 me protocol andar hai.
     """
+    _E.start_ring()
     if CFG.get("server_in_mcp", True) and not fast_server_alive():
         with contextlib.suppress(Exception):
             # port busy ho to MCP phir bhi chalega (tools in-process hain)
@@ -2174,8 +2382,10 @@ def run_mcp():
         method = req.get("method", "")
         rid = req.get("id")
         if method == "initialize":
+            req_ver = (req.get("params") or {}).get("protocolVersion")
+            supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
             result = {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": req_ver if req_ver in supported else "2026-07-28",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "agentseeai", "version": VERSION},
             }
@@ -2185,7 +2395,7 @@ def run_mcp():
         elif method == "ping":
             out.write(_rpc_result(rid, {}))
         elif method == "tools/list":
-            out.write(_rpc_result(rid, {"tools": [_mcp_tool_entry(n) for n in _MCP_TOOLS]}))
+            out.write(_rpc_result(rid, {"tools": [_mcp_tool_entry(n) for n in _enabled_mcp_tools()]}))
         elif method == "tools/call":
             params = req.get("params") or {}
             out.write(_rpc_result(rid, _mcp_call(params.get("name", ""), params.get("arguments") or {})))
