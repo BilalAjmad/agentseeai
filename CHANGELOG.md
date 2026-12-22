@@ -10,13 +10,18 @@
 - Background UIA actions (`uia`): invoke / set_value / toggle / select / expand without focus steal
 - `burst`: full-speed RAM-only capture with real fps
 - `window` management: focus / minimize / maximize / restore / close / move / resize
-- Changed-region hints and action timing in every result
-- MCP tool profiles (`full` / `minimal`) and protocol version negotiation
+- Browser channel over CDP: tabs, open, eval, text, click, type, screenshot
+- Windows built-in OCR engine (auto-preferred when `winsdk` is present)
+- Optional DXGI capture backend (dxcam) with automatic fallback
+- MCP resources (`agentseeai://screenshot/latest`), progress notifications, and tool profiles (`full` / `minimal`)
+- Multi-agent leases (`lease`, `lease_release`, `leases`) with TTL
+- `trace` command and changed-region hints + action timing in every result
 - Events log rotation
+- Single-file exe build (PyInstaller) and release workflow
 
 ### Changed
 - Windows window/app helpers use pygetwindow + ctypes (no pywin32 / psutil needed)
-- 32 headless tests
+- 41 headless tests
 
 ## [2.2.0] - 2026-11-21
 

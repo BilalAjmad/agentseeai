@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: pip install -e . pytest ruff build pyinstaller
+      - name: Lint
+        run: python -m ruff check .
+      - name: Test
+        run: python -m pytest tests -q
+      - name: Wheel
+        run: python -m build --wheel
+      - name: Exe
+        run: python -m PyInstaller --onefile --name agentseeai --paths . --collect-submodules agentseeai --hidden-import socketserver --exclude-module matplotlib --noconfirm agentseeai/__main__.py
+      - name: Smoke exe
+        run: .\dist\agentseeai.exe version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentseeai-windows
+          path: dist/*

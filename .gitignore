@@ -9,3 +9,4 @@ livedesk_last.png
 *.egg-info/
 dist/
 build/
+*.spec

@@ -141,6 +141,7 @@ Prints `http://127.0.0.1:8765/?t=TOKEN`. Open in browser. STOP blocks all action
 - `find_image` (v2 NEW) - find an image/template on screen (cv2)
 - `pixel` (v2 NEW) - read the color of one pixel
 - `find_color` (v2 NEW) - find a color on screen (numpy-fast)
+- `browser_tabs` / `browser_open` / `browser_eval` / `browser_text` / `browser_click` / `browser_type` / `browser_screenshot` (v2.3 NEW) - drive a real Chrome/Edge tab over CDP (DOM-level, no pixels). Start the browser with `--remote-debugging-port=9222`.
 
 **Hands (doing):**
 - `click(x,y,button,clicks)` - left/right/middle, single/double
@@ -157,6 +158,7 @@ Prints `http://127.0.0.1:8765/?t=TOKEN`. Open in browser. STOP blocks all action
 - `wait_change(seconds)` - block until screen changes
 - `wait_for_text(text, seconds)` - block until text appears (OCR + AX, optional region)
 - `events` - JSON line per action (tail with `agentseeai events`)
+- `trace` - same log, human-readable (time + action + changed %)
 
 **Info:**
 - `windows` - list all windows
@@ -174,6 +176,7 @@ Prints `http://127.0.0.1:8765/?t=TOKEN`. Open in browser. STOP blocks all action
 - Human moves mouse = agent pauses, must re-look
 - `~/.agentseeai_stop` file = hard stop (delete to resume)
 - App allowlist/denylist + max actions per minute
+- `lease(owner, scope, ttl)` / `lease_release` / `leases` - multi-agent: ek waqt me ek agent input control kare (TTL auto-expire)
 - Every action logged to `~/.agentseeai_actions.log`
 - Live viewer at localhost:8765 with STOP / Resume / Approve / Deny buttons
 
@@ -213,7 +216,8 @@ agentseeai never thinks. It only sees and acts. Your AI agent is the brain. agen
   "capture_fps": 30,
   "capture_idle_s": 10,
   "shot_ttl_s": 120,
-  "tool_profile": "full"
+  "tool_profile": "full",
+  "image_delivery": "inline"
 }
 ```
 
@@ -249,13 +253,13 @@ Prints lazy-import time, frame fresh/cached time, OCR time, cache-hit time, and 
 cd agentseeai && python -m pytest tests/ -q
 agentseeai doctor && agentseeai bench
 ```
-32 tests, headless-safe (no display needed).
+41 tests, headless-safe (no display needed).
 
 ## Files
 
 - `agentseeai/_core.py` - core (single module)
 - `agentseeai/__init__.py` - package entry
-- `tests/test_v2.py` - 32 tests
+- `tests/test_v2.py` - 41 tests
 - `README.md` - this file
 - `LICENSE` - MIT
 
@@ -269,6 +273,17 @@ agentseeai doctor && agentseeai bench
 | `click_text` not working | OCR engine "off" - install pytesseract/rapidocr; or text is an icon - use `find_image` |
 | Coordinates off on Windows | DPI scaling - v2 is DPI-aware; otherwise set display scale to 100% |
 | Click not working in a game | anti-cheat input block (by design off-limits) |
+| Browser tools: "koi debuggable page nahi mila" | Chrome/Edge ko `--remote-debugging-port=9222` ke saath chalao |
+| OCR slow | `pip install winsdk` (Windows OCR auto) or `rapidocr-onnxruntime` + region OCR |
+
+## Build & release
+
+```
+python -m build --wheel
+python -m PyInstaller --onefile --name agentseeai --paths . --collect-submodules agentseeai --hidden-import socketserver --exclude-module matplotlib --noconfirm agentseeai/__main__.py
+```
+
+`dist/agentseeai.exe` ek single-file app hai. GitHub release workflow tags (`v*`) par wheel + exe banata hai.
 
 ## License
 
