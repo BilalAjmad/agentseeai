@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agentseeai v2.0.0 — THE FAST EDITION (2026-11-21).
+Agentseeai v2.2.0 — THE FAST EDITION (2026-11-21).
 Eyes + hands for ANY AI agent. No AI and no API key inside.
 The agent you already use (Claude Code, Codex, Gemini CLI, Cursor...) is the brain.
 
@@ -56,14 +56,28 @@ SCOPE (real desktop, no sandbox needed)
     - Not 60 fps video: agent thinking time is seconds per STEP,
       but each individual eye/hand operation is now milliseconds.
 """
+import contextlib
+import hashlib
+import hmac
+import inspect
+import io
+import json
+import logging
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
 VERSION = "2.2.0"
 __version__ = VERSION
 BUILD_DATE = "2026-11-21"
-
-import hashlib, hmac, inspect, io, json, logging, os, secrets, socket, subprocess, sys, tempfile, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------- config
 CONFIG_PATH = Path.home() / ".agentseeai.json"
@@ -98,7 +112,7 @@ DEFAULT_CONFIG = {
     "events_path": str(Path.home() / ".agentseeai_events.jsonl"),
     "open_app_adaptive": True,    # window change ka wait (fixed 1s nahi)
 }
-CFG: Dict[str, Any] = DEFAULT_CONFIG.copy()
+CFG: dict[str, Any] = DEFAULT_CONFIG.copy()
 if CONFIG_PATH.exists():
     try:
         with open(CONFIG_PATH) as f:
@@ -126,12 +140,13 @@ log = logging.getLogger("agentseeai")
 
 # shared state
 _lock = threading.RLock()
+_action_lock = threading.RLock()  # serializes actions; does NOT block the viewer stream
 _rate_lock = threading.Lock()
 _prev = [None]            # last committed thumbnail (change detection)
 _mouse = [None]          # last known mouse pos (human-move detection)
-_session_log: List[dict] = []
-_approval_queue: Dict[str, dict] = {}
-_action_times: List[float] = []
+_session_log: list[dict] = []
+_approval_queue: dict[str, dict] = {}
+_action_times: list[float] = []
 
 
 def load_config():
@@ -232,6 +247,8 @@ def log_action(action, params, result, changed=None):
     safe_params = "[redacted]" if action in _SENSITIVE else params
     entry = {"t": time.time(), "action": action, "params": safe_params, "result": (result or "")[:200]}
     _session_log.append(entry)
+    if len(_session_log) > 500:
+        del _session_log[:-500]
     if CFG["log_actions"]:
         log.info(f"{action}({safe_params}) -> {str(result)[:120]}")
     try:
@@ -299,7 +316,7 @@ class FrameEngine:
         self._sct = None
 
     # -- raw capture ------------------------------------------------------
-    def grab(self, region: Optional[dict] = None):
+    def grab(self, region: dict | None = None):
         """Full-res capture (mss persistent; one retry on stale instance)."""
         PIL = _pil()
         for attempt in (0, 1):
@@ -311,7 +328,8 @@ class FrameEngine:
                     mons[idx] if 1 <= idx < len(mons) else (mons[1] if len(mons) > 1 else mons[0])
                 )
                 raw = s.grab(mon)
-                self._mon_bounds = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
+                if region is None:
+                    self._mon_bounds = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
                 return PIL.Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             except Exception:
                 self._reset()
@@ -334,7 +352,7 @@ class FrameEngine:
         return raw_img
 
     # -- cached scaled frame -----------------------------------------------
-    def frame(self, fresh: bool = False, max_age_ms: Optional[float] = None, monitor_idx=None):
+    def frame(self, fresh: bool = False, max_age_ms: float | None = None, monitor_idx=None):
         """Scaled (<= MAXW) frame. TTL-cache reads; fresh=True forces grab."""
         with _lock:
             ttl = CFG.get("frame_ttl_ms", 250) if max_age_ms is None else max_age_ms
@@ -371,7 +389,7 @@ class FrameEngine:
 
     def change(self, img, commit: bool = True) -> float:
         t, p = self.thumb(img), _prev[0]
-        pct = 0.0 if p is None else sum(abs(a - b) for a, b in zip(t, p)) / (len(t) * 255) * 100
+        pct = 0.0 if p is None else sum(abs(a - b) for a, b in zip(t, p, strict=False)) / (len(t) * 255) * 100
         if commit:
             with _lock:
                 _prev[0] = t
@@ -410,7 +428,7 @@ class OCREngine:
     """
 
     def __init__(self) -> None:
-        self._cache: Dict[str, dict] = {}
+        self._cache: dict[str, dict] = {}
         self._rapid = None
         self._engine = None
 
@@ -449,7 +467,7 @@ class OCREngine:
             return False
 
     # -- core ---------------------------------------------------------------
-    def _tess_words(self, img) -> List[dict]:
+    def _tess_words(self, img) -> list[dict]:
         import pytesseract
         gray = img.convert("L")
         if gray.width < 1300:
@@ -475,7 +493,7 @@ class OCREngine:
             words.append({"w": w, "x": x, "y": y, "w_px": ww, "h_px": hh, "conf": conf})
         return words
 
-    def _rapid_words(self, img) -> List[dict]:
+    def _rapid_words(self, img) -> list[dict]:
         import numpy as np
         arr = np.array(img.convert("RGB"))[:, :, ::-1]  # RGB->BGR
         try:
@@ -483,10 +501,7 @@ class OCREngine:
         except Exception:
             out = None
         # rapidocr versions differ: some return (result, elapse), some just result
-        if isinstance(out, tuple):
-            result = out[0]
-        else:
-            result = out
+        result = out[0] if isinstance(out, tuple) else out
         words = []
         if result:
             for box, text, score in result:
@@ -541,7 +556,7 @@ class OCREngine:
             return "OCR not available (install pytesseract or rapidocr)"
         return self.analyze(img)["text"]
 
-    def region_text(self, img, box: Tuple[int, int, int, int]) -> str:
+    def region_text(self, img, box: tuple[int, int, int, int]) -> str:
         """OCR sirf region (x,y,w,h) — 5-10x faster than full screen."""
         x, y, w, h = box
         crop = img.crop((max(0, x), max(0, y), min(img.width, x + w), min(img.height, y + h)))
@@ -576,7 +591,7 @@ def _ratio(a: str, b: str) -> float:
         return 100.0 if a == b else 0.0
 
 
-def fuzzy_rank(query: str, candidates: List[str], limit: int = 5) -> List[Tuple[float, str]]:
+def fuzzy_rank(query: str, candidates: list[str], limit: int = 5) -> list[tuple[float, str]]:
     """Best matches first. Substring bonus ke saath scoring."""
     q = query.lower()
     scored = []
@@ -594,7 +609,7 @@ def fuzzy_rank(query: str, candidates: List[str], limit: int = 5) -> List[Tuple[
 
 # ---------------------------------------------------------------- a11y (cached)
 AX_TTL = [0.0]
-_AX_CACHE: List = []
+_AX_CACHE: list = []
 
 
 def ax_tree():
@@ -609,7 +624,7 @@ def ax_tree():
     return nodes
 
 
-def _ax_walk() -> List:
+def _ax_walk() -> list:
     """v1 walk logic (Windows UIA / win32 / macOS AX / Linux AT-SPI)."""
     from dataclasses import dataclass as _dc
 
@@ -619,12 +634,12 @@ def _ax_walk() -> List:
         role: str
         name: str
         value: str
-        bounds: Tuple[int, int, int, int]
+        bounds: tuple[int, int, int, int]
         enabled: bool = True
         focused: bool = False
         selected: bool = False
 
-    nodes: List[AXNode] = []
+    nodes: list[AXNode] = []
     has_ax = False
     if sys.platform == "win32":
         try:
@@ -649,10 +664,8 @@ def _ax_walk() -> List:
                     eid = f"{role}:{name}:{x}:{y}:{w}:{h}"[:120]
                     if w > 0 and h > 0:
                         val = ""
-                        try:
+                        with contextlib.suppress(Exception):
                             val = el.GetValuePattern().Value or ""
-                        except Exception:
-                            pass
                         nodes.append(AXNode(eid, role, name, val, (x, y, w, h), bool(el.IsEnabled), bool(el.HasKeyboardFocus), False))
                 except Exception:
                     pass
@@ -666,18 +679,14 @@ def _ax_walk() -> List:
         except Exception as e:
             log.warning(f"Windows UIA failed: {e}")
             try:
-                import win32gui
+                import pygetwindow as gw
 
-                def enum_windows(hwnd, _):
-                    if win32gui.IsWindowVisible(hwnd):
-                        title = win32gui.GetWindowText(hwnd)
-                        if title:
-                            rect = win32gui.GetWindowRect(hwnd)
-                            x, y, w, h = rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]
-                            eid = f"window:{title}:{x}:{y}:{w}:{h}"[:120]
-                            nodes.append(AXNode(eid, "window", title, "", (x, y, w, h), True, False, False))
-
-                win32gui.EnumWindows(enum_windows, None)
+                for w in gw.getAllWindows():
+                    title = w.title
+                    if title:
+                        x, y, ww, hh = w.left, w.top, w.width, w.height
+                        eid = f"window:{title}:{x}:{y}:{ww}:{hh}"[:120]
+                        nodes.append(AXNode(eid, "window", title, "", (x, y, ww, hh), True, False, False))
             except Exception:
                 pass
     elif sys.platform == "darwin":
@@ -869,14 +878,27 @@ def _foreground_app_name() -> str:
     """Best-effort name of the foreground application (lowercase)."""
     try:
         if sys.platform == "win32":
-            import win32gui, win32process, psutil
-            hwnd = win32gui.GetForegroundWindow()
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            return psutil.Process(pid).name().lower()
+            import ctypes
+            from ctypes import wintypes
+            user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+            hwnd = user32.GetForegroundWindow()
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            # PROCESS_QUERY_LIMITED_INFORMATION: works for normal apps without pywin32/psutil
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+            if not handle:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(len(buf))
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+            finally:
+                kernel32.CloseHandle(handle)
+            return ""
         if sys.platform == "darwin":
             from AppKit import NSWorkspace
             return NSWorkspace.sharedWorkspace().frontmostApplication().localizedName().lower()
-        import subprocess
         out = subprocess.check_output(["xdotool", "getwindowfocus", "getwindowname"], text=True, stderr=subprocess.DEVNULL)
         return out.strip().lower()
     except Exception:
@@ -886,30 +908,15 @@ def _foreground_app_name() -> str:
 def check_app_allowed():
     if not CFG["allowlist"] and not CFG["denylist"]:
         return True
-    try:
-        if sys.platform == "win32":
-            import win32gui, win32process, psutil
-            hwnd = win32gui.GetForegroundWindow()
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            name = psutil.Process(pid).name().lower()
-        elif sys.platform == "darwin":
-            from AppKit import NSWorkspace
-            name = NSWorkspace.sharedWorkspace().frontmostApplication().localizedName().lower()
-        else:
-            out = subprocess.check_output(["xdotool", "getwindowfocus", "getwindowname"], text=True, stderr=subprocess.DEVNULL)
-            name = out.strip().lower()
-        for deny in CFG["denylist"]:
-            if deny.lower() in name:
-                return False
-        if CFG["allowlist"]:
-            for allow in CFG["allowlist"]:
-                if allow.lower() in name:
-                    return True
+    name = _foreground_app_name()
+    if not name:
+        return True  # cannot identify the app -> do not block every action
+    for deny in CFG["denylist"]:
+        if deny.lower() in name:
             return False
-        return True
-    except Exception as e:
-        log.warning(f"check_app_allowed failed ({e}); allowing action (denylist inactive)")
-        return True
+    if CFG["allowlist"]:
+        return any(allow.lower() in name for allow in CFG["allowlist"])
+    return True
 
 
 def to_screen(x, y):
@@ -926,23 +933,13 @@ def act(fn, settle=None, no_look: bool = False):
     guard()
     if not check_app_allowed():
         raise RuntimeError("Current app is denylisted or not in allowlist.")
-    # require_confirm gating: apps in this list need human approval
-    try:
-        name = _foreground_app_name()
-        rc = [r.lower() for r in (CFG.get("require_confirm") or [])]
-        if name and any(r in name for r in rc) and fast_server_alive():
-            try:
-                _, amsg = ask_approval(f"Confirm action on '{name}'?", timeout=15.0)
-                if "denied" in str(amsg).lower():
-                    raise RuntimeError("Action not confirmed by human.")
-            except RuntimeError:
-                raise
-            except Exception:
-                pass  # viewer unavailable -> proceed
-    except RuntimeError:
-        raise
-    except Exception:
-        pass
+    # require_confirm gating: apps in this list need human approval (fail closed)
+    name = _foreground_app_name()
+    rc = [r.lower() for r in (CFG.get("require_confirm") or [])]
+    if name and any(r in name for r in rc):
+        _, amsg = ask_approval(f"Confirm action on '{name}'?", timeout=15.0)
+        if ": approved" not in str(amsg).lower():
+            raise RuntimeError(f"Action not confirmed by human ({amsg}).")
     _E.invalidate()  # action screen badal deta hai — purani image jhoot bolegi
     fn()
     pag = _pyautogui()
@@ -962,7 +959,7 @@ def act(fn, settle=None, no_look: bool = False):
 def screenshot():
     guard_look()
     img = _E.frame(fresh=True)
-    pct = _E.change(img, commit=False)
+    pct = _E.change(img)
     return img, f"image {img.width}x{img.height}. changed {pct}% since last look"
 
 
@@ -1090,7 +1087,7 @@ def wait_change(timeout: float = 5.0):
     while time.time() < end:
         img = _E.frame(fresh=True)
         t = _E.thumb(img)
-        d = 0 if base is None else sum(abs(a - b) for a, b in zip(t, base)) / (len(t) * 255) * 100
+        d = 0 if base is None else sum(abs(a - b) for a, b in zip(t, base, strict=False)) / (len(t) * 255) * 100
         if d > CFG["change_threshold"]:
             time.sleep(min(0.3, CFG.get("settle_ms", 120) / 1000.0))
             break
@@ -1143,7 +1140,7 @@ def zoom(x: int, y: int, w: int = 200, h: int = 200):
         region = {"left": left, "top": top, "width": right - left, "height": bottom - top}
         zimg = _E.grab(region=region)
     except Exception:
-        full = pag.screenshot()
+        full = _pyautogui().screenshot()
         zimg = full.crop((left, top, right, bottom))
     zimg = zimg.resize((zimg.width * 2, zimg.height * 2))
     return zimg, f"zoomed {zimg.width}x{zimg.height} around ({x},{y})"
@@ -1169,7 +1166,7 @@ def record(seconds: float = 3.0, fps: float = 2.0):
     return sheet, f"recorded {len(frames)} frames over {seconds}s -> contact sheet {sheet.width}x{sheet.height}"
 
 
-def _parse_region(region: str) -> Optional[Tuple[int, int, int, int]]:
+def _parse_region(region: str) -> tuple[int, int, int, int] | None:
     """'x,y,w,h' string -> tuple (invalid -> None)."""
     try:
         parts = [int(p.strip()) for p in str(region).split(",")]
@@ -1207,7 +1204,7 @@ def find_text(query: str, top: int = 3):
     """v2: AX + OCR + fuzzy, top matches with coords (clickable)."""
     guard_look()
     img = _E.frame()
-    matches: List[str] = []
+    matches: list[str] = []
 
     nodes = ax_tree()
     el = find_element(nodes, query)
@@ -1235,9 +1232,8 @@ def find_text(query: str, top: int = 3):
                 matches.append(f"OCR: '{wd['w']}' @({sx},{sy}) conf={round(wd['conf'])} match={round(score)}%")
                 break
 
-    if not matches:
-        if query.lower() in analysis.get("text", "").lower():
-            matches.append(f"OCR text: '{query}' (coords nahi mile — zoom use karo)")
+    if not matches and query.lower() in analysis.get("text", "").lower():
+        matches.append(f"OCR text: '{query}' (coords nahi mile — zoom use karo)")
     if not matches:
         return img, f"NOT FOUND: '{query}' in {len(nodes)} elements, {len(words)} OCR words"
     return img, "FOUND:\n" + "\n".join(matches[:top])
@@ -1337,11 +1333,28 @@ def find_color(r: int, g: int, b: int, tol: int = 16, region: str = ""):
         return None, "NOT FOUND color"
 
 
+def _ax_scaled_nodes(nodes):
+    """AX bounds are real-screen pixels; screenshot/click use scaled pixels."""
+    pag = _pyautogui()
+    W, H = pag.size()
+    ox, oy = _E._out
+    if not (W and H and ox and oy):
+        return nodes
+    import copy
+    out = []
+    for n in nodes:
+        m = copy.copy(n)
+        x, y, w, h = n.bounds
+        m.bounds = (round(x * ox / W), round(y * oy / H), round(w * ox / W), round(h * oy / H))
+        out.append(m)
+    return out
+
+
 def elements():
     guard_look()
-    nodes = ax_tree()
-    text = ax_to_text(nodes)
     img = _E.frame()
+    nodes = ax_tree()
+    text = ax_to_text(_ax_scaled_nodes(nodes))
     return img, text
 
 
@@ -1351,15 +1364,10 @@ def windows():
     out = []
     if sys.platform == "win32":
         try:
-            import win32gui
-
-            def cb(hwnd, _):
-                if win32gui.IsWindowVisible(hwnd):
-                    t = win32gui.GetWindowText(hwnd)
-                    if t:
-                        out.append({"title": t, "hwnd": hwnd, "rect": list(win32gui.GetWindowRect(hwnd))})
-
-            win32gui.EnumWindows(cb, None)
+            import pygetwindow as gw  # comes with pyautogui on Windows
+            for w in gw.getAllWindows():
+                if w.title:
+                    out.append({"title": w.title, "rect": [w.left, w.top, w.width, w.height]})
         except Exception as e:
             return _E.frame(), f"windows error: {e}"
     elif sys.platform == "darwin":
@@ -1398,13 +1406,10 @@ def focus(title_query: str):
     q = title_query.lower()
     if sys.platform == "win32":
         try:
-            import win32gui
-
-            def cb(hwnd, _):
-                if win32gui.IsWindowVisible(hwnd) and q in win32gui.GetWindowText(hwnd).lower():
-                    win32gui.SetForegroundWindow(hwnd)
-
-            win32gui.EnumWindows(cb, None)
+            import pygetwindow as gw
+            matches = [w for w in gw.getAllWindows() if q in (w.title or "").lower()]
+            if matches:
+                matches[0].activate()
         except Exception as e:
             return _E.frame(), f"focus error: {e}"
     elif sys.platform == "darwin":
@@ -1415,15 +1420,11 @@ def focus(title_query: str):
     else:
         try:
             wids = []
-            try:
+            with contextlib.suppress(Exception):
                 wids = subprocess.check_output(["xdotool", "search", "--name", title_query], text=True, stderr=subprocess.DEVNULL).split()
-            except Exception:
-                pass
             if not wids:
-                try:
+                with contextlib.suppress(Exception):
                     wids = subprocess.check_output(["xdotool", "search", "--class", title_query], text=True, stderr=subprocess.DEVNULL).split()
-                except Exception:
-                    pass
             if wids:
                 subprocess.run(["xdotool", "windowfocus", wids[0]], check=False, stderr=subprocess.DEVNULL)
                 subprocess.run(["xdotool", "windowraise", wids[0]], check=False, stderr=subprocess.DEVNULL)
@@ -1449,7 +1450,11 @@ def open_app(name: str):
         return _E.frame(), f"app '{name}' is denylisted"
     try:
         if sys.platform == "win32":
-            subprocess.Popen(["cmd", "/c", "start", "", name], shell=False)
+            # ShellExecute: no cmd.exe, so "&" in the name cannot run a second command.
+            try:
+                os.startfile(name)
+            except OSError:
+                subprocess.Popen([name])  # no shell either: only runs a real file
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-a", name])
         else:
@@ -1533,26 +1538,65 @@ def status():
     return img, json.dumps(info, indent=2)
 
 
+APPROVALS_FILE = Path.home() / ".agentseeai_approvals.json"
+
+
+def _approvals_read() -> dict[str, dict]:
+    """Pending approvals shared across processes (viewer may run separately)."""
+    try:
+        with open(APPROVALS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _approvals_write(data: dict[str, dict]) -> None:
+    try:
+        tmp = APPROVALS_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, APPROVALS_FILE)
+    except Exception:
+        pass
+
+
 def ask_approval(question: str, timeout: float = 60.0):
     guard()
     aid = secrets.token_urlsafe(6)
-    _approval_queue[aid] = {"status": "pending", "question": question, "answer": None, "created": time.time()}
+    entry = {"status": "pending", "question": question, "answer": None, "created": time.time()}
+    _approval_queue[aid] = entry
+    for k in [k for k, e in _approval_queue.items() if time.time() - e.get("created", 0) > 600]:
+        _approval_queue.pop(k, None)
+    pending = _approvals_read()
+    pending[aid] = dict(entry)
+    _approvals_write(pending)
     try:
         with open(EVENTS_PATH, "a") as f:
             f.write(json.dumps({"t": time.time(), "approval": aid, "question": question}) + "\n")
     except Exception:
         pass
     end = time.time() + float(timeout)
+    answer = None
     while time.time() < end:
         st = _approval_queue[aid]["status"]
         if st in ("approved", "denied"):
-            ans = _approval_queue[aid]["answer"]
-            img = _E.frame()
-            return img, f"approval {aid}: {st}. answer={ans}"
+            answer = _approval_queue[aid]["answer"]
+            break
+        disk = _approvals_read().get(aid) or {}
+        if disk.get("status") in ("approved", "denied"):
+            _approval_queue[aid]["status"] = disk["status"]
+            _approval_queue[aid]["answer"] = disk.get("answer")
+            answer = disk.get("answer")
+            break
         time.sleep(0.5)
-    _approval_queue[aid]["status"] = "timeout"
+    else:
+        _approval_queue[aid]["status"] = "timeout"
+    disk = _approvals_read()
+    disk.pop(aid, None)
+    _approvals_write(disk)
     img = _E.frame()
-    return img, f"approval {aid}: timeout after {timeout}s"
+    return img, f"approval {aid}: {_approval_queue[aid]['status']}. answer={answer}"
 
 
 # ---------------------------------------------------------------- batch `do` (v2 NEW)
@@ -1572,7 +1616,7 @@ CLI_NAMES = {
 }
 
 
-def execute_steps(steps: List[dict]) -> Tuple[Optional[Any], str]:
+def execute_steps(steps: list[dict]) -> tuple[Any | None, str]:
     """Batch runner: [{cmd, args, kwargs, no_look}] — ek process, ek journey.
 
     har step me no_look:true ho to screenshot skip (ms-level chain),
@@ -1583,12 +1627,12 @@ def execute_steps(steps: List[dict]) -> Tuple[Optional[Any], str]:
     img = None
     for i, st in enumerate(steps):
         if not isinstance(st, dict):
-            return img, f"step {i} not an object: {st!r}"
+            return img, f"ERROR: step {i} not an object: {st!r}"
         guard_look()
         cmd = st.get("cmd") or st.get("command") or ""
         fn = CLI_NAMES.get(cmd)
         if fn is None:
-            return img, f"step {i}: unknown command '{cmd}'"
+            return img, f"ERROR: step {i}: unknown command '{cmd}'"
         args = st.get("args", [])
         kwargs = dict(st.get("kwargs") or {})
         if st.get("no_look"):
@@ -1600,7 +1644,7 @@ def execute_steps(steps: List[dict]) -> Tuple[Optional[Any], str]:
             msgs.append(f"{i + 1}. {cmd}: {msg}")
         except Exception as e:
             msgs.append(f"{i + 1}. {cmd}: ERROR {e}")
-            return img, "\n".join(msgs)
+            return img, "ERROR\n" + "\n".join(msgs)
     if img is not None:
         pass  # aakhri img wapas
     else:
@@ -1617,7 +1661,7 @@ def do(steps: str):
     try:
         parsed = json.loads(steps)
     except Exception as e:
-        raise ValueError(f"bad JSON steps: {e}")
+        raise ValueError(f"bad JSON steps: {e}") from e
     if not isinstance(parsed, list):
         raise ValueError("steps must be a JSON array")
     if not parsed:
@@ -1668,19 +1712,26 @@ class Viewer(BaseHTTPRequestHandler):
             except Exception:
                 return
         if self.path.startswith("/approvals"):
+            data = _approvals_read()
+            for k, v in _approval_queue.items():
+                if v.get("status") == "pending":
+                    data.setdefault(k, v)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps(_approval_queue).encode())
+            self.wfile.write(json.dumps(data).encode())
             return
         page = (
             f'<meta name=viewport content="width=device-width"><title>Agentseeai v2</title>'
             f'<body style="margin:0;background:#111;color:#eee;font-family:sans-serif">'
             f'<div style="padding:8px"><button onclick="act(\'stop\')">STOP</button> '
             f'<button onclick="act(\'resume\')">Resume</button> <span id=s></span></div>'
+            f'<div id=ap style="padding:8px"></div>'
             f'<img style="width:100%" src="/stream?t={TOKEN}">'
             f'<script>'
             f'function act(a){{fetch("/"+a+"?t={TOKEN}",{{method:"POST",headers:{{"Origin":"http://127.0.0.1:{PORT}"}}}}).then(r=>r.text()).then(t=>document.getElementById("s").innerText=t);}}'
+            f'function ans(id,st){{fetch("/answer?t={TOKEN}",{{method:"POST",headers:{{"Origin":"http://127.0.0.1:{PORT}","Content-Type":"application/json"}},body:JSON.stringify({{id:id,status:st}})}});}}'
+            f'async function poll(){{try{{const d=await (await fetch("/approvals?t={TOKEN}")).json();const el=document.getElementById("ap");el.innerHTML="";for(const id in d){{if(d[id].status!=="pending")continue;const row=document.createElement("div");row.textContent=d[id].question+" ";const ok=document.createElement("button");ok.textContent="Approve";ok.onclick=()=>ans(id,"approved");const no=document.createElement("button");no.textContent="Deny";no.onclick=()=>ans(id,"denied");row.append(ok,no);el.append(row);}}}}catch(e){{}}}}setInterval(poll,1500);poll();'
             f'</script></body>'
         ).encode()
         self.send_response(200)
@@ -1701,10 +1752,8 @@ class Viewer(BaseHTTPRequestHandler):
             self.wfile.write(b"stopped")
             return
         if self.path.startswith("/resume"):
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 STOP_FILE.unlink()
-            except FileNotFoundError:
-                pass
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
@@ -1721,6 +1770,11 @@ class Viewer(BaseHTTPRequestHandler):
                 if aid in _approval_queue:
                     _approval_queue[aid]["status"] = status
                     _approval_queue[aid]["answer"] = answer
+                disk = _approvals_read()
+                if aid in disk:
+                    disk[aid]["status"] = status
+                    disk[aid]["answer"] = answer
+                    _approvals_write(disk)
             except Exception:
                 pass
             self.send_response(200)
@@ -1750,22 +1804,20 @@ _STATS = {"served": 0, "cache_hits": 0, "started": time.time()}
 
 
 class _FastHandler(__import__("socketserver").BaseRequestHandler):
-    def _read_line(self) -> Optional[bytes]:
+    def _read_line(self) -> bytes | None:
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = self.request.recv(65536)
             if not chunk:
-                return None if not buf else buf
+                return buf if buf else None
             buf += chunk
             if len(buf) > 1024 * 1024:
                 return None
         return buf
 
     def _send(self, obj: dict):
-        try:
+        with contextlib.suppress(Exception):
             self.request.sendall((json.dumps(obj) + "\n").encode())
-        except Exception:
-            pass
 
     def handle(self):
         while True:
@@ -1782,8 +1834,12 @@ class _FastHandler(__import__("socketserver").BaseRequestHandler):
                 continue
             t0 = time.time()
             try:
-                with _lock:
+                # __ping/__stats/__shutdown never wait behind a long action (e.g. approval)
+                if str(req.get("cmd", "")).startswith("__"):
                     resp = _fast_dispatch(req)
+                else:
+                    with _action_lock:
+                        resp = _fast_dispatch(req)
             except Exception as e:
                 resp = {"ok": False, "msg": f"{type(e).__name__}: {e}"}
             resp["ms"] = round((time.time() - t0) * 1000.0, 2)
@@ -1812,7 +1868,7 @@ def _fast_dispatch(req: dict) -> dict:
     if cmd == "do":
         steps = (req.get("args") or [""])[0] if req.get("args") else ""
         img, msg = do(steps)
-        out: dict = {"ok": True, "msg": str(msg)}
+        out: dict = {"ok": not str(msg).startswith("ERROR"), "msg": str(msg)}
         if img is not None and req.get("want_img"):
             import base64 as _b64
             out["img_b64_png"] = _b64.b64encode(encode(img, "PNG")).decode()
@@ -1824,10 +1880,8 @@ def _fast_dispatch(req: dict) -> dict:
     kwargs = dict(req.get("kwargs") or {})
     img, msg = fn(*args, **kwargs)
     if cmd not in ("__ping", "__stats", "__shutdown"):
-        try:
+        with contextlib.suppress(Exception):
             log_action(cmd, {"args": args, "kwargs": kwargs}, msg, changed=_extract_changed(msg))
-        except Exception:
-            pass
     out = {"ok": True, "msg": str(msg)}
     if img is not None and req.get("want_img"):
         import base64 as _b64
@@ -1845,7 +1899,6 @@ class _FastTCPServer(__import__("socketserver").ThreadingTCPServer):
 
 
 def start_fast_server(port: int = None, quiet: bool = False):
-    import socketserver
     port = port or FAST_PORT
     srv = _FastTCPServer(("127.0.0.1", port), _FastHandler)
     _fast_server[0] = srv
@@ -1855,7 +1908,7 @@ def start_fast_server(port: int = None, quiet: bool = False):
     return srv
 
 
-def fast_send(obj: dict, port: int = None, timeout: float = 60.0) -> Optional[dict]:
+def fast_send(obj: dict, port: int = None, timeout: float = 60.0) -> dict | None:
     """TCP JSON-lines client (CLI forward isi se karta hai)."""
     port = port or FAST_PORT
     try:
@@ -1879,13 +1932,11 @@ def fast_server_alive(port: int = None, timeout: float = 0.25) -> bool:
     return bool(resp and resp.get("ok"))
 
 
-def cmd_serve(argv: List[str]):
+def cmd_serve(argv: list[str]):
     port = FAST_PORT
     if "--port" in argv:
-        try:
+        with contextlib.suppress(Exception):
             port = int(argv[argv.index("--port") + 1])
-        except Exception:
-            pass
     if fast_server_alive(port):
         print(f"fast server already running on 127.0.0.1:{port}")
         return 0
@@ -1906,25 +1957,31 @@ def cmd_serve(argv: List[str]):
     except KeyboardInterrupt:
         pass
     finally:
-        try:
+        with contextlib.suppress(Exception):
             _fast_server[0].server_close()
-        except Exception:
-            pass
     print("\nfast server band.")
     return 0
 
 
 # ---------------------------------------------------------------- CLI (auto-forward)
-def coerce_args(fn, argv_list: List[str]) -> list:
-    """v1 logic: annotation-int/float/bool + int/float fallback."""
+def coerce_args(fn, argv_list: list[str]) -> list:
+    """CLI strings -> the types the signature declares.
+
+    Only an int/float/bool annotation converts. A str parameter stays a
+    string, so `type 123` types "123" instead of crashing on an int.
+    """
     params = list(inspect.signature(fn).parameters.values())
     args = []
-    for pp, v in zip(params, argv_list):
+    for pp, v in zip(params, argv_list, strict=False):
         ann = pp.annotation
-        if ann in (int, float):
-            args.append(ann(v))
-        elif ann == bool:
+        if ann is int:
+            args.append(int(v))
+        elif ann is float:
+            args.append(float(v))
+        elif ann is bool:
             args.append(str(v).lower() in ("true", "1", "yes"))
+        elif ann is str:
+            args.append(v)
         else:
             try:
                 args.append(int(v))
@@ -1964,14 +2021,17 @@ def run_cli(argv):
         return 0
     if cmd == "view":
         start_viewer()
-        threading.Event().wait()
+        with contextlib.suppress(KeyboardInterrupt):
+            threading.Event().wait()
         return 0
     if cmd == "events":
         if not EVENTS_PATH.exists():
             print("no events yet")
             return 0
-        for line in EVENTS_PATH.read_text().splitlines()[-50:]:
-            print(line)
+        from collections import deque
+        with open(EVENTS_PATH, errors="replace") as f:
+            for line in deque(f, maxlen=50):
+                print(line.rstrip())
         return 0
     if cmd == "doctor":
         return doctor()
@@ -2016,21 +2076,19 @@ def run_cli(argv):
             print(f"do: {e}")
             return 1
         _print_result(img, msg)
-        return 0
+        return 0 if not str(msg).startswith("ERROR") else 1
     fn = CLI_NAMES[cmd]
     args = coerce_args(fn, argv[1:])
     img, msg = fn(*args)
-    try:
+    with contextlib.suppress(Exception):
         log_action(cmd, {"args": args}, msg, changed=_extract_changed(msg))
-    except Exception:
-        pass
     _print_result(img, msg)
     return 0
 
 
 # ---------------------------------------------------------------- MCP (built-in stdio, no SDK dep)
 def _schema_for(fn) -> dict:
-    props: Dict[str, dict] = {}
+    props: dict[str, dict] = {}
     required = []
     for name, p in inspect.signature(fn).parameters.items():
         ann = p.annotation
@@ -2070,14 +2128,15 @@ def _mcp_call(name: str, arguments: dict) -> dict:
         img, msg = fn(**arguments)
     except Exception as e:
         return {"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}], "isError": True}
-    try:
+    with contextlib.suppress(Exception):
         log_action(name, arguments, msg, changed=_extract_changed(msg))
-    except Exception:
-        pass
     content = [{"type": "text", "text": str(msg)}]
     if img is not None:
         content.append({"type": "image", "data": _b64.b64encode(encode(img, "PNG")).decode(), "mimeType": "image/png"})
-    return {"content": content}
+    result: dict = {"content": content}
+    if name == "do" and str(msg).startswith("ERROR"):
+        result["isError"] = True
+    return result
 
 
 def _rpc_result(resp_id, result):
@@ -2094,10 +2153,9 @@ def run_mcp():
     v1 me ye SDK pe depend karta tha; v2 me protocol andar hai.
     """
     if CFG.get("server_in_mcp", True) and not fast_server_alive():
-        try:
+        with contextlib.suppress(Exception):
+            # port busy ho to MCP phir bhi chalega (tools in-process hain)
             start_fast_server(quiet=True)  # CLI + MCP dono millisecond mode me
-        except Exception:
-            pass  # port busy ho to MCP phir bhi chalega (tools in-process hain)
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
@@ -2107,6 +2165,10 @@ def run_mcp():
             req = json.loads(line)
         except Exception:
             out.write(_rpc_error(None, -32700, "parse error"))
+            out.flush()
+            continue
+        if not isinstance(req, dict):
+            out.write(_rpc_error(None, -32600, "invalid request"))
             out.flush()
             continue
         method = req.get("method", "")
@@ -2202,6 +2264,13 @@ def bench():
 
 
 def main():
+    # Windows consoles are often cp1252; UIA names can contain unicode that
+    # would otherwise crash print(). Replace instead of crash.
+    try:
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
     sys.exit(run_cli(sys.argv[1:]) or 0)
 
 

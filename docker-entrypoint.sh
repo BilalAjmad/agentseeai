@@ -15,7 +15,7 @@ fi
 
 # start agentseeai viewer
 export DISPLAY=:99
-python3 /opt/agentseeai/agentseeai.py view > /tmp/viewer.log 2>&1 &
+python3 -m agentseeai view > /tmp/viewer.log 2>&1 &
 sleep 2
 cat /tmp/viewer.log
 

@@ -1,4 +1,7 @@
-﻿import importlib.util, sys, os
+﻿import importlib.util
+import os
+import sys
+
 _here = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("agentseeai._core", os.path.join(_here, "_core.py"))
 _mod = importlib.util.module_from_spec(_spec)

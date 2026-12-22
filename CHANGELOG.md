@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.2.0] - 2026-11-21
+
+### Fixed (audit pass)
+- open_app: no more `cmd /c start` (a name with `&` could run a second command)
+- zoom: crash when capture failed (`pag` was undefined)
+- pixel/zoom: no longer corrupt the monitor bounds used by click coordinate mapping
+- MCP server: a non-object JSON line no longer crashes the process
+- CLI: numeric-looking text (`type 123`) stays a string instead of crashing
+- require_confirm: fails closed on timeout or denial (was fail-open)
+- approvals: shared across processes via `~/.agentseeai_approvals.json`, Approve/Deny buttons in the viewer
+- fast server: actions no longer hold the frame lock (viewer keeps streaming during an approval)
+- Windows foreground app detection and window list without pywin32 (ctypes + pygetwindow)
+- Dockerfile/entrypoint now match the package layout
+- batch `do`: a failed step is reported as an error, not success
+- screenshot: change % now updates after each look
+- `tree`: coordinates are in screenshot space, same as click
+- memory: session log capped, approvals pruned, events read as a tail
+- packaging: removed unused deps (mcp, pynput), fixed `all` extra on every platform, ruff config updated
+- docs: README/setup commands match the real package
+
 ## [2.1.0] - 2026-11-21
 
 ### Fixed (from code review)

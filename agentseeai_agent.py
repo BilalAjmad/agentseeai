@@ -8,7 +8,12 @@ Usage:
 
 Requires: pip install openai
 """
-import argparse, json, os, subprocess, sys, time
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
 
 try:
     from openai import OpenAI
@@ -65,7 +70,7 @@ def main():
         aargs = decision.get("args", [])
         if action:
             print("RUNNING:", action, aargs)
-            print(run_cli(action, *aargs))
+            print(run_cli(action, *[str(a) for a in aargs]))
         history.append({"role": "assistant", "content": content})
         time.sleep(0.5)
 

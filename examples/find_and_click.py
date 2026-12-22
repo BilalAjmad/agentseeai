@@ -1,5 +1,6 @@
 # Example: take a screenshot and find a button
 import sys
+
 sys.path.insert(0, ".")
 import agentseeai
 

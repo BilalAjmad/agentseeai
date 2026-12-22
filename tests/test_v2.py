@@ -1,6 +1,5 @@
 """agentseeai v2 headless test-suite (koi display/pyautogui nahi chahiye)."""
 
-import json
 import sys
 import time
 from pathlib import Path
@@ -54,9 +53,10 @@ def fake_desktop(monkeypatch):
     PIL_img = PIL.Image.new("RGB", (1280, 800), (250, 250, 250))
 
     monkeypatch.setattr(A, "guard", lambda: None)
+    monkeypatch.setattr(A, "_foreground_app_name", lambda: "")
     monkeypatch.setattr(A, "_pyautogui", lambda: _pag[0])
     monkeypatch.setattr(A._E, "grab", lambda region=None: PIL_img.copy())
-    monkeypatch.setattr(A, "ax_tree", lambda: [])
+    monkeypatch.setattr(A, "ax_tree", list)
     _pag = [FakePag()]
     # OCR words (scaled coords me) — 'Login' button + 'Sign up' + 'Search'
     words = [
@@ -174,7 +174,7 @@ def test_do_batch(fake_desktop, monkeypatch):
     img, msg = A.execute_steps(steps)
     lines = msg.splitlines()
     assert len(lines) == 3 and lines[0].startswith("1. click:")
-    kinds = [c[0] for c in fake_desktop.pag.calls]
+    [c[0] for c in fake_desktop.pag.calls]
     assert "click" in str(fake_desktop.pag.calls)
     assert ("write", 5) in fake_desktop.pag.calls
 
@@ -225,7 +225,7 @@ def test_parse_region():
 # ---------------------------------------------------------------- FastServer (pytest)
 def test_fast_server_roundtrip(monkeypatch):
     port = 8792
-    srv = A.start_fast_server(port=port, quiet=True)
+    A.start_fast_server(port=port, quiet=True)
     time.sleep(0.15)
     try:
         resp = A.fast_send({"cmd": "__ping"}, port=port)
@@ -279,6 +279,21 @@ def test_run_cli_unknown(monkeypatch, capsys):
     rc = A.run_cli(["sabotage_cmd"])
     assert rc == 1
     assert "unknown command" in capsys.readouterr().out
+
+
+def test_require_confirm_fails_closed(fake_desktop, monkeypatch):
+    monkeypatch.setattr(A, "_foreground_app_name", lambda: "powershell.exe")
+    monkeypatch.setattr(A, "ask_approval", lambda q, timeout=0: (None, "approval x: timeout after 1s"))
+    with pytest.raises(RuntimeError):
+        A.click(10, 10, no_look=True)
+
+
+def test_require_confirm_approved_runs(fake_desktop, monkeypatch):
+    monkeypatch.setattr(A, "_foreground_app_name", lambda: "powershell.exe")
+    monkeypatch.setattr(A, "ask_approval", lambda q, timeout=0: (None, "approval x: approved. answer=yes"))
+    A.CFG["settle_ms"] = 0
+    img, msg = A.click(10, 10, no_look=True)
+    assert img is None and "fast" in msg
 
 
 def test_do_tool_in_cli_names_registry():

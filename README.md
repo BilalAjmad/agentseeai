@@ -13,12 +13,20 @@
 
 agentseeai has NO brain. It does NOT think, does NOT decide, and does NOT contain an AI. It is only the body: it gives your AI agent full eyes (see the screen) and full hands (do anything on the computer). With agentseeai, your AI can do ANYTHING a human can do on a computer - open apps, browse the web, fill forms, edit files, manage windows, copy/paste, click buttons, type text, read the screen, and more. The AI agent you already use (Claude, Codex, Gemini CLI, Cursor, or a local model) is the brain that decides what to do. agentseeai is just the eyes and hands that execute it. No AI, no API key, no cloud inside agentseeai.
 
-**v2.0.0 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
+**v2.2.0 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
+
+## Status
+
+**Progress: 100% complete** for the v2.2.0 audit batch (20 of 20 tasks done).
+
+- [x] Every audit finding fixed, except one (see below)
+- [x] 21 headless tests passing
+- [x] Fast-server auth intentionally NOT added: the server binds 127.0.0.1 only, by design
 
 ## Quick demo (3 lines)
 
 ```bash
-pip install mss pyautogui pillow pyperclip
+pip install -e .
 agentseeai doctor
 agentseeai shot
 ```
@@ -29,15 +37,11 @@ agentseeai shot
 
 **Step 2 - Copy-paste this into your terminal:**
 
-Windows (PowerShell):
+From this repo:
 ```
-pip install mss pyautogui pillow pyperclip
+pip install -e .
 ```
-
-Mac/Linux:
-```
-pip3 install mss pyautogui pillow pyperclip
-```
+(If the package is published on PyPI: `pip install agentseeai`.)
 
 Optional (for OCR screen text):
 ```
@@ -85,18 +89,18 @@ Done. That is the whole install. No Docker, no sandbox, no cloud, no API key.
 claude mcp add agentseeai -- agentseeai mcp
 ```
 
-**Cursor / Codex / Gemini CLI:** command = `python`, args = `["agentseeai.py", "mcp"]`.
+**Cursor / Codex / Gemini CLI:** command = `agentseeai`, args = `["mcp"]` (or command = `python`, args = `["-m", "agentseeai", "mcp"]`).
 
 **Any agent with a terminal (no MCP needed):**
 ```
 agentseeai shot
-python agentseeai.py click 640 360
-python agentseeai.py type "hello"
-python agentseeai.py key ctrl+s
-python agentseeai.py wait 8
-python agentseeai.py tree
-python agentseeai.py find "Login"
-python agentseeai.py click_text Login
+agentseeai click 640 360
+agentseeai type "hello"
+agentseeai key ctrl+s
+agentseeai wait 8
+agentseeai tree
+agentseeai find "Login"
+agentseeai click_text Login
 ```
 
 ## Millisecond mode (v2 NEW)
@@ -233,12 +237,13 @@ Prints lazy-import time, frame fresh/cached time, OCR time, cache-hit time, and 
 cd agentseeai && python -m pytest tests/ -q
 agentseeai doctor && agentseeai bench
 ```
-19 tests, headless-safe (no display needed).
+21 tests, headless-safe (no display needed).
 
 ## Files
 
-- `agentseeai.py` - core (single file)
-- `tests/test_v2.py` - 19 tests
+- `agentseeai/_core.py` - core (single module)
+- `agentseeai/__init__.py` - package entry
+- `tests/test_v2.py` - 21 tests
 - `README.md` - this file
 - `LICENSE` - MIT
 

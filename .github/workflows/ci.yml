@@ -19,7 +19,9 @@ jobs:
           sudo apt-get install -y xvfb openbox xterm wmctrl xdotool tesseract-ocr python3-tk x11-utils xclip gnome-screenshot scrot
       - name: Install python deps
         run: |
-          pip install -e "." && pip install pytest pytest-xvfb
+          pip install -e "." && pip install pytest pytest-xvfb ruff
+      - name: Lint
+        run: python -m ruff check .
       - name: Run tests under Xvfb
         run: |
           pkill -f Xvfb || true
@@ -34,7 +36,7 @@ jobs:
           xterm -geometry 80x24+10+10 &
           sleep 2
           pytest -q
-          kill  || true
+          kill $XVFB_PID || true
 
   windows-smoke:
     runs-on: windows-latest
@@ -44,7 +46,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install deps
-        run: pip install mss pyautogui pillow pyperclip pynput
+        run: pip install -e .
       - name: Import check
         run: python -c "import agentseeai; print('import ok')"
 
@@ -56,6 +58,6 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install deps
-        run: pip install mss pyautogui pillow pyperclip pynput
+        run: pip install -e .
       - name: Import check
         run: python -c "import agentseeai; print('import ok')"
