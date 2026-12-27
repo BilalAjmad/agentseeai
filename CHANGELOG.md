@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.4.0] - 2026-12-27
+
+### Added
+- `BODY-GUIDE.md`: brain-body co-design manual for any AI model
+- Optional SendInput backend (`input_backend: sendinput` or `auto`) for low-latency Win32 input
+
+### Fixed
+- `test_capture_ring_idles_out` isolated from slow DXGI init on unsupported GPUs
+
+### Changed
+- 42 headless tests
+
 ## [2.3.0] - 2026-12-23
 
 ### Added

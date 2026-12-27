@@ -381,6 +381,7 @@ def test_capture_ring(monkeypatch):
 def test_capture_ring_idles_out(monkeypatch):
     import PIL.Image
     monkeypatch.setattr(A._E, "grab", lambda region=None: PIL.Image.new("RGB", (64, 48)))
+    monkeypatch.setattr(A._E, "_grab_fast", lambda: (None, False))  # isolate idle logic from DXGI hardware
     A._E.stop_ring()
     assert _wait_until(lambda: not A._E._ring_on)
     monkeypatch.setitem(A.CFG, "capture_idle_s", 0.05)
@@ -545,6 +546,24 @@ def test_trace(monkeypatch, tmp_path, capsys):
     A._event_append({"t": time.time(), "approval": "abc", "question": "Allow?"})
     img, msg = A.trace()
     assert "click" in msg and "approval abc" in msg
+
+
+# ---------------------------------------------------------------- v2.3: SendInput
+@pytest.mark.skipif(A.sys.platform != "win32", reason="Windows SendInput only")
+def test_sendinput_structs_and_dispatch(monkeypatch):
+    s = A._si_structs()
+    assert s["ctypes"].sizeof(s["INPUT"]) in (28, 40)
+    calls = []
+    monkeypatch.setattr(s["user32"], "SendInput", lambda n, arr, size: calls.append((n, size)) or n)
+    monkeypatch.setitem(A.CFG, "input_backend", "sendinput")
+    A._si_click(100, 200)
+    # 1 move + (down, up) for one click
+    assert len(calls) == 3 and all(c[1] == s["ctypes"].sizeof(s["INPUT"]) for c in calls)
+    calls.clear()
+    A._si_key("ctrl+s")
+    assert len(calls) == 1 and calls[0][0] == 4  # 2 keys x (press + release)
+    monkeypatch.setitem(A.CFG, "input_backend", "auto")
+
 
 
 def test_event_log_rotation(monkeypatch, tmp_path):

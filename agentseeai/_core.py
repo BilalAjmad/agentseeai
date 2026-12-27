@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agentseeai v2.3.0 — THE FAST EDITION (2026-11-21).
+Agentseeai v2.4.0 — THE FAST EDITION (2026-11-21).
 Eyes + hands for ANY AI agent. No AI and no API key inside.
 The agent you already use (Claude Code, Codex, Gemini CLI, Cursor...) is the brain.
 
@@ -76,7 +76,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 __version__ = VERSION
 BUILD_DATE = "2026-11-21"
 
@@ -95,6 +95,7 @@ DEFAULT_CONFIG = {
     "ax_ttl_ms": 500,             # accessibility tree cache TTL
     "fast_port": 8700,            # fast server TCP port (127.0.0.1 only)
     "input_pause_ms": 0,          # pyautogui.PAUSE (v1: 30ms har event)
+    "input_backend": "pyautogui",  # pyautogui | sendinput | auto (auto = sendinput on win32)
     "move_duration_ms": 0,        # moveTo duration (v1: 150ms)
     "clipboard_min_chars": 60,    # isse lamba text = clipboard paste (instant)
     "max_actions_per_minute": 240,# v1: 60 — v2 fast mode ke liye 4x
@@ -1193,6 +1194,120 @@ def act(fn, settle=None, no_look: bool = False):
     return img, f"done. screen changed {pct}%. image {img.width}x{img.height}{where}. {took_ms} ms.{warn}"
 
 
+# ---------------------------------------------------------------- SendInput (win32 fast path)
+_VK = {
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "option": 0x12,
+    "shift": 0x10, "win": 0x5B, "super": 0x5B, "cmd": 0x5B, "command": 0x5B,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74,
+    "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79,
+    "f11": 0x7A, "f12": 0x7B,
+}
+_SI_BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+_SI_CACHE: dict = {}
+
+
+def si_available() -> bool:
+    want = str(CFG.get("input_backend", "auto")).lower()
+    if want == "pyautogui" or sys.platform != "win32":
+        return False
+    return want == "sendinput" or _probe("ctypes")
+
+
+def _si_structs():
+    """Win32 INPUT structs (cached). SendInput is faster and DPI-correct."""
+    if _SI_CACHE:
+        return _SI_CACHE
+    import ctypes
+    from ctypes import wintypes
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ULONG_PTR)]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    _SI_CACHE.update(INPUT=INPUT, MOUSEINPUT=MOUSEINPUT, KEYBDINPUT=KEYBDINPUT,
+                     user32=ctypes.windll.user32, ctypes=ctypes)
+    return _SI_CACHE
+
+
+def _si_send(*items):
+    s = _si_structs()
+    INPUT = s["INPUT"]
+    arr = (INPUT * len(items))(*items)
+    return s["user32"].SendInput(len(items), arr, s["ctypes"].sizeof(INPUT))
+
+
+def _si_input(kind, **kw):
+    s = _si_structs()
+    return s["INPUT"](type=kind, **kw)
+
+
+def _si_move(x: int, y: int) -> None:
+    # Absolute coords normalized to 0..65535 of the virtual desktop
+    u32 = _si_structs()["user32"]
+    W = u32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+    H = u32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+    X = u32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    Y = u32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    dx = round((x - X) * 65535 / max(1, W - 1))
+    dy = round((y - Y) * 65535 / max(1, H - 1))
+    _si_send(_si_input(0, mi=_si_structs()["MOUSEINPUT"](dx=dx, dy=dy, dwFlags=0x0001 | 0x4000)))
+
+
+def _si_click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+    _si_move(x, y)
+    down, up = _SI_BUTTONS.get(button, _SI_BUTTONS["left"])
+    MOUSEINPUT = _si_structs()["MOUSEINPUT"]
+    for _ in range(max(1, int(clicks))):
+        _si_send(_si_input(0, mi=MOUSEINPUT(dwFlags=down)))
+        _si_send(_si_input(0, mi=MOUSEINPUT(dwFlags=up)))
+
+
+def _si_key(keys: str) -> None:
+    """Send a key combo (e.g. ctrl+s) via SendInput with hardware scancodes."""
+    s = _si_structs()
+    KEYBDINPUT = s["KEYBDINPUT"]
+    u32 = s["user32"]
+    parts = [p.strip().lower() for p in str(keys).lower().replace(" ", "").split("+") if p]
+    codes = []
+    for p in parts:
+        vk = _VK.get(p)
+        if vk is None and len(p) == 1:
+            res = u32.VkKeyScanW(ord(p))
+            if res != -1:
+                vk = res & 0xFF
+                if res & 0x0100:
+                    codes.append((0x10, u32.MapVirtualKeyW(0x10, 0)))
+        if vk is not None:
+            codes.append((vk, u32.MapVirtualKeyW(vk, 0)))
+    if not codes:
+        return
+    press = [_si_input(1, ki=KEYBDINPUT(wVk=vk, wScan=sc, dwFlags=0x0008)) for vk, sc in codes]
+    release = [_si_input(1, ki=KEYBDINPUT(wVk=vk, wScan=sc, dwFlags=0x0008 | 0x0002))
+               for vk, sc in reversed(codes)]
+    _si_send(*(press + release))
+
+
 # ---------------------------------------------------------------- hands (v1 API + speed)
 def screenshot():
     guard_look()
@@ -1202,12 +1317,21 @@ def screenshot():
 
 
 def click(x: int, y: int, button: str = "left", clicks: int = 1, no_look: bool = False):
-    return act(lambda: _pyautogui().click(*to_screen(x, y), clicks=clicks, button=button), no_look=no_look)
+    rx, ry = to_screen(x, y)
+    return act(
+        (lambda: _si_click(rx, ry, button, clicks)) if si_available()
+        else (lambda: _pyautogui().click(rx, ry, clicks=clicks, button=button)),
+        no_look=no_look,
+    )
 
 
 def move(x: int, y: int, duration_ms: int = None):
+    rx, ry = to_screen(x, y)
     d = (CFG.get("move_duration_ms", 0) if duration_ms is None else duration_ms) / 1000.0
-    return act(lambda: _pyautogui().moveTo(*to_screen(x, y), duration=d))
+    return act(
+        (lambda: _si_move(rx, ry)) if si_available()
+        else (lambda: _pyautogui().moveTo(rx, ry, duration=d)),
+    )
 
 
 def drag(x1: int, y1: int, x2: int, y2: int):
@@ -1265,9 +1389,12 @@ _KEY_ALIASES = {"cmd": "command", "ctrl": "ctrl", "control": "ctrl", "win": "win
 
 
 def key(keys: str, no_look: bool = False):
-    parts = keys.lower().replace(" ", "").split("+")
-    mapped = [_KEY_ALIASES.get(p, p) for p in parts]
-    return act(lambda: _pyautogui().hotkey(*mapped), no_look=no_look)
+    mapped = [_KEY_ALIASES.get(p, p) for p in keys.lower().replace(" ", "").split("+")]
+    return act(
+        (lambda: _si_key(keys)) if si_available()
+        else (lambda: _pyautogui().hotkey(*mapped)),
+        no_look=no_look,
+    )
 
 
 def hold_key(keys: str, duration: float = 1.0):
