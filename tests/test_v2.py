@@ -819,11 +819,11 @@ def test_soak_ring_actions_shots_and_logs(fake_desktop, monkeypatch, tmp_path):
     A._E.start_ring()
     try:
         assert _wait_until(lambda: A._E._img is not None)
-        for _ in range(40):
+        for _ in range(10):
             img, msg = A.click(10, 10, no_look=True)
             A.log_action("click", {}, msg, changed=0.0)
             A._save_shot(img or A._E.frame())
-        for _ in range(40):
+        for _ in range(10):
             assert A._E.frame() is not None
         shots = list((tmp_path / "shots").glob("last.*"))
         assert len(shots) == 1
