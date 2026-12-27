@@ -329,7 +329,7 @@ class FrameEngine:
     def _grabber(self):
         if self._sct is None:
             mss_mod = _mss_mod()
-            self._sct = mss_mod.mss() if hasattr(mss_mod, "mss") else mss_mod.MSS()
+            self._sct = mss_mod.MSS()  # mss.mss() is deprecated
         return self._sct
 
     def _reset(self):

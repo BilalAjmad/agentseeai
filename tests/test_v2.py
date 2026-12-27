@@ -736,7 +736,8 @@ def test_allowlist_fails_closed_when_unknown(monkeypatch):
 
 def test_uia_empty_query(fake_desktop):
     _, msg = A.uia_action("")
-    assert "empty query" in msg
+    expected = "empty query" if A.sys.platform == "win32" else "Windows-only"
+    assert expected in msg
 
 
 def test_file_lock_mutual_exclusion(tmp_path):
@@ -768,6 +769,7 @@ def test_windows_ocr_inside_running_loop():
 
 # ---------------------------------------------------------------- optional OpenAI driver
 def test_agent_driver_sends_image_and_blocks_bad_action(monkeypatch, tmp_path):
+    pytest.importorskip("openai")
     import importlib.util
     from types import SimpleNamespace
     root = Path(__file__).resolve().parent.parent

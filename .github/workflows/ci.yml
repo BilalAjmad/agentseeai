@@ -16,7 +16,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb openbox xterm wmctrl xdotool tesseract-ocr python3-tk x11-utils xclip gnome-screenshot scrot
+          sudo apt-get install -y xvfb xauth openbox xterm wmctrl xdotool tesseract-ocr python3-tk x11-utils xclip gnome-screenshot scrot
       - name: Install python deps
         run: |
           pip install -e "." && pip install pytest pytest-xvfb ruff mypy
@@ -26,19 +26,13 @@ jobs:
         run: python -m mypy agentseeai
       - name: Run tests under Xvfb
         run: |
-          pkill -f Xvfb || true
-          sleep 1
-          export DISPLAY=:99
-          Xvfb :99 -screen 0 1280x800x24 -ac +extension GLX +render -noreset &
-          XVFB_PID=$!
-          sleep 3
-          xdpyinfo -display :99 | grep -i depth || true
-          openbox &
-          sleep 1
-          xterm -geometry 80x24+10+10 &
-          sleep 2
-          pytest -q
-          kill $XVFB_PID || true
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            openbox &
+            sleep 1
+            xterm -geometry 80x24+10+10 &
+            sleep 1
+            pytest -q
+          '
 
   windows-smoke:
     runs-on: windows-latest
