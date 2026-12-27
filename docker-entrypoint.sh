@@ -9,7 +9,7 @@ sleep 1
 
 # start vnc (optional, for human viewing) - skip if not installed
 if command -v x11vnc >/dev/null 2>&1; then
-    x11vnc -display :99 -nopw -listen 0.0.0.0 -xkb -forever -shared >/tmp/x11vnc.log 2>&1 &
+    x11vnc -display :99 -nopw -listen 127.0.0.1 -xkb -forever -shared >/tmp/x11vnc.log 2>&1 &
     sleep 1
 fi
 

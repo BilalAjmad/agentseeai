@@ -13,18 +13,18 @@
 
 agentseeai has NO brain. It does NOT think, does NOT decide, and does NOT contain an AI. It is only the body: it gives your AI agent full eyes (see the screen) and full hands (do anything on the computer). With agentseeai, your AI can do ANYTHING a human can do on a computer - open apps, browse the web, fill forms, edit files, manage windows, copy/paste, click buttons, type text, read the screen, and more. The AI agent you already use (Claude, Codex, Gemini CLI, Cursor, or a local model) is the brain that decides what to do. agentseeai is just the eyes and hands that execute it. No AI, no API key, no cloud inside agentseeai.
 
-**v2.4.0 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
+**v2.4.1 = THE FAST EDITION.** Every action that took 400-700 ms in v1 now takes 0.2-5 ms. agentseeai v2 keeps full back-compat with v1: same command names, same output format, same MCP tools, same safety rules. If the fast server is not running, the CLI still works in slow/local mode, exactly like v1.
 
 ## Status
 
-**Progress: 100% complete** for the v2.4.0 speed/control/brain-body batch (all tasks done).
+**Progress: 100% complete** for the v2.4.1 deep-review + speed/control/brain-body batch (all tasks done).
 
 - [x] Capture ring, JPEG delivery, ephemeral screenshots, log rotation
 - [x] Element IDs + `click_element`, background UIA actions, `burst`, window management
 - [x] Browser/CDP channel, Windows OCR, optional DXGI/SendInput backends
 - [x] MCP resources + progress, tool profiles, multi-agent leases, `trace`
 - [x] `BODY-GUIDE.md` — brain-body co-design manual for any AI model
-- [x] 42 headless tests passing
+- [x] 54 headless tests passing
 - [x] Fast-server auth intentionally NOT added: the server binds 127.0.0.1 only, by design
 
 ## Quick demo (3 lines)
@@ -257,7 +257,7 @@ Prints lazy-import time, frame fresh/cached time, OCR time, cache-hit time, and 
 cd agentseeai && python -m pytest tests/ -q
 agentseeai doctor && agentseeai bench
 ```
-41 tests, headless-safe (no display needed).
+54 tests, headless-safe (no display needed).
 
 ## Brain-body co-design
 
@@ -270,7 +270,7 @@ Point your agent at it (or paste it into its instructions) so the brain uses the
 - `agentseeai/_core.py` - core (single module)
 - `agentseeai/__init__.py` - package entry
 - `BODY-GUIDE.md` - agent-facing body manual
-- `tests/test_v2.py` - 42 tests
+- `tests/test_v2.py` - 54 tests
 - `README.md` - this file
 - `LICENSE` - MIT
 

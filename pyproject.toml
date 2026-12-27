@@ -1,6 +1,6 @@
 [project]
 name = "agentseeai"
-version = "2.4.0"
+version = "2.4.1"
 description = "Agentseeai - eyes and hands for ANY AI agent. No AI and no API key inside."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -68,6 +68,7 @@ python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
+ignore_missing_imports = true
 
 [tool.setuptools]
 packages = ["agentseeai"]

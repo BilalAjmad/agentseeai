@@ -1,3 +1,3 @@
-﻿from agentseeai import main
+﻿from agentseeai._core import main
 
 main()

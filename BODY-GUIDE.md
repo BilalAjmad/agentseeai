@@ -54,7 +54,8 @@ look  ->  decide ONE action  ->  act  ->  read result (changed %, regions, ms)  
   (`shot_ttl_s`, default 120s), overwritten on the next screenshot, private folder.
 - MCP image content is inline memory (or `image_delivery: "resource"`).
 - `agentseeai clean` deletes all temporary screenshots immediately.
-- Logs rotate (5 MB). Desktop actions and approvals are audit-recorded; typed text is redacted.
+- Logs rotate (5 MB). Desktop actions and approvals are audit-recorded; typed text,
+  clipboard contents and OCR results are redacted from logs.
 
 ## 6. Safety contract (human stays in control)
 
@@ -81,7 +82,7 @@ look  ->  decide ONE action  ->  act  ->  read result (changed %, regions, ms)  
 ## 8. MCP profile for token-limited brains
 
 Set `"tool_profile": "minimal"` (or `AGENTSEEAI_TOOL_PROFILE=minimal`) to expose
-9 core tools instead of 45: screenshot, click, type_text, key, wait_change,
+9 core tools instead of the full set: screenshot, click, type_text, key, wait_change,
 find_text, click_text, status, do. Combine complex actions in `do`.
 
 ## 9. What NOT to expect

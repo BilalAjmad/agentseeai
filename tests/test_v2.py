@@ -613,3 +613,154 @@ def test_burst_ram_only(fake_desktop):
 def test_window_action_not_found(fake_desktop):
     img, msg = A.window_action("zz_no_such_window_zz_123")
     assert "NOT FOUND" in msg or "error" in msg
+
+
+# ---------------------------------------------------------------- review fixes (regressions)
+def test_log_action_redacts_sensitive_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "_session_log", [])
+    monkeypatch.setattr(A, "EVENTS_PATH", tmp_path / "events.jsonl")
+    A.log_action("clip_get", {}, "clipboard: super_secret_password")
+    assert A._session_log[-1]["result"] == "[redacted]"
+    A.log_action("click", {"args": [10, 20]}, "done. screen changed 1%")
+    assert "changed 1%" in A._session_log[-1]["result"]
+
+
+def test_ax_tree_caches_empty_tree(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_walk():
+        calls["n"] += 1
+        return []
+
+    monkeypatch.setattr(A, "_ax_walk", fake_walk)
+    A.AX_TTL[0] = 0.0
+    A.CFG["ax_ttl_ms"] = 5000
+    try:
+        assert A.ax_tree() == []
+        assert A.ax_tree() == []
+        assert calls["n"] == 1
+    finally:
+        A.AX_TTL[0] = 0.0
+
+
+def test_multimonitor_scaling(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(A._E, "_mon_bounds", (1920, 0, 1920, 1080))
+    monkeypatch.setattr(A._E, "_out", [1280, 720])
+    monkeypatch.setattr(A, "_pyautogui", lambda: SimpleNamespace(size=lambda: (3840, 1080),
+                                                                  position=lambda: SimpleNamespace(x=2500, y=300)))
+    assert A._real_to_scaled(2500, 300) == (387, 200)
+    assert A._real_to_scaled(1920, 0) == (0, 0)
+    assert A.to_screen(387, 200) == (2500, 300)
+    node = SimpleNamespace(bounds=(2500, 300, 100, 40))
+    assert A._ax_center_scaled(node) == (420, 213)
+    scaled = A._ax_scaled_nodes([node])
+    assert scaled[0].bounds == (387, 200, 66, 27)
+    _, msg = A.cursor_position()
+    assert "@(387,200)" in msg
+    A._E._mon_bounds = (0, 0, 1280, 800)
+
+
+def test_mcp_bad_params_do_not_crash(monkeypatch, capsys):
+    import io
+    monkeypatch.setattr(A._E, "start_ring", lambda: False)
+    monkeypatch.setattr(A, "fast_server_alive", lambda port=None, timeout=0.25: True)
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "bad"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": [1, 2]},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": 42},
+    ]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(json.dumps(r) for r in reqs) + "\n"))
+    A.run_mcp()
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(out) == 3
+    assert out[0]["result"]["protocolVersion"] == "2026-07-28"
+    assert "error" in out[2]
+
+
+def test_viewer_bad_token_and_content_length():
+    import urllib.error
+    import urllib.request
+    os.environ["AGENTSEEAI_TOKEN"] = "tok123"
+    A.TOKEN = "tok123"
+    A.PORT = 8898
+    srv = A.start_viewer()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen("http://127.0.0.1:8898/?t=%C3%A9")
+        assert e.value.code == 403
+        req = urllib.request.Request(
+            "http://127.0.0.1:8898/answer?t=tok123", data=b"{}",
+            headers={"Origin": "http://127.0.0.1:8898", "Content-Length": "not-a-number"}, method="POST",
+        )
+        assert urllib.request.urlopen(req).read() == b"ok"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fast_dispatch_jpeg(monkeypatch):
+    import base64 as _b64
+
+    import PIL.Image
+    monkeypatch.setattr(A, "guard_look", lambda: None)
+    monkeypatch.setattr(A._E, "frame", lambda fresh=False: PIL.Image.new("RGB", (8, 8)))
+    resp = A._fast_dispatch({"cmd": "screenshot", "args": [], "want_img": True})
+    assert resp["ok"] and resp["img_mime"] == "image/jpeg"
+    assert _b64.b64decode(resp["img_b64"])[:2] == b"\xff\xd8"
+
+
+def test_run_cli_only_strips_leading_local(monkeypatch, fake_desktop, tmp_path):
+    monkeypatch.setattr(A, "SHOT_DIR", tmp_path / "shots")
+    monkeypatch.setattr(A, "fast_server_alive", lambda port=None, timeout=0.25: False)
+    monkeypatch.setattr(A, "check_rate_limit", lambda: None)
+    A.CFG["settle_ms"] = 0
+    assert A.run_cli(["--local", "type", "--local"]) == 0
+    assert ("write", 7) in fake_desktop.pag.calls
+
+
+def test_status_redacts_token(fake_desktop):
+    _, msg = A.status()
+    assert A.TOKEN not in msg
+    assert "redacted" in msg
+
+
+def test_allowlist_fails_closed_when_unknown(monkeypatch):
+    monkeypatch.setattr(A, "_foreground_app_name", lambda: "")
+    A.CFG["allowlist"] = ["notepad.exe"]
+    try:
+        assert A.check_app_allowed() is False
+    finally:
+        A.CFG["allowlist"] = []
+
+
+def test_uia_empty_query(fake_desktop):
+    _, msg = A.uia_action("")
+    assert "empty query" in msg
+
+
+def test_file_lock_mutual_exclusion(tmp_path):
+    import threading
+    lockfile = tmp_path / "leases.json"
+    hits = []
+    def worker():
+        with A._file_lock(lockfile, timeout=3.0):
+            hits.append(1)
+            time.sleep(0.02)
+            hits.append(2)
+    ts = [threading.Thread(target=worker) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert hits == [1, 2, 1, 2, 1, 2]
+
+
+@pytest.mark.skipif(not A._OCR._win_ok(), reason="Windows OCR not available")
+def test_windows_ocr_inside_running_loop():
+    import asyncio
+
+    import PIL.Image
+    async def caller():
+        return A._OCR._win_words(PIL.Image.new("RGB", (60, 30), "white"))
+    assert isinstance(asyncio.run(caller()), list)

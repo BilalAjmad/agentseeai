@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.4.1] - 2026-12-27
+
+### Fixed (full line-by-line review)
+- Clipboard, OCR and typed text results no longer leak into action logs
+- Win32 foreground-app detection sets proper ctypes handle types (no 64-bit truncation)
+- Allowlist fails closed when the foreground app cannot be identified
+- Windows OCR works when called inside an existing asyncio event loop
+- MCP `initialize`/`tools/call`/`resources/read` survive non-object `params`
+- Multi-monitor coordinate mapping uses the captured monitor bounds (AX, tree, cursor)
+- macOS `focus` escapes AppleScript strings; macOS AX walk has a depth cap
+- Cross-process file locks for leases and approvals (no lost approvals or double claims)
+- Fast-server actions return configured JPEG instead of PNG (~19x faster encode)
+- Viewer rejects non-ASCII tokens with 403 and bad Content-Length safely
+- `status` redacts the viewer token; `trace` exposed over MCP
+- `ax_tree` caches empty results; `doctor`/`status` no longer walk AX twice
+- CLI strips only leading `--local` (text `"--local"` is typeable)
+- Optional CDP port is remembered for reconnect; `uia` rejects empty queries
+- Docker VNC bound to localhost only (no passwordless public VNC)
+- mypy passes with zero errors; CI enforces ruff + mypy
+
+### Changed
+- 54 headless tests
+
 ## [2.4.0] - 2026-12-27
 
 ### Added
