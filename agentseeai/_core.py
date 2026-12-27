@@ -645,15 +645,22 @@ class OCREngine:
                                     "w_px": r.width, "h_px": r.height, "conf": 95.0})
                 return out
 
-            # asyncio.run() crashes if the caller already has an event loop (library use).
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                return asyncio.run(go())
+            # Run in a worker thread: safe when a caller has a running asyncio loop,
+            # and avoids WinRT/comtypes COM-apartment deadlocks on Windows.
             box: list = []
-            t = threading.Thread(target=lambda: box.append(asyncio.run(go())))
+            err: list = []
+
+            def _worker() -> None:
+                try:
+                    box.append(asyncio.run(go()))
+                except Exception as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=_worker, daemon=True)
             t.start()
-            t.join()
+            t.join(timeout=30)
+            if err:
+                raise err[0]
             return box[0] if box else []
 
         return list(run())
