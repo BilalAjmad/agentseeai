@@ -2989,6 +2989,7 @@ def run_mcp():
                 "protocolVersion": req_ver if req_ver in supported else "2026-07-28",
                 "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "agentseeai", "version": VERSION},
+                "instructions": "Read BODY-GUIDE.md beside this server for the body contract: tool choice, scaled coords, ephemeral frames, safety and failure recovery. Brain decides; agentseeai sees and acts.",
             }
             out.write(_rpc_result(rid, result))
         elif method == "notifications/initialized":

@@ -480,6 +480,7 @@ def test_mcp_resources(monkeypatch, capsys):
     A.run_mcp()
     out = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert "resources" in out[0]["result"]["capabilities"]
+    assert "BODY-GUIDE.md" in out[0]["result"]["instructions"]
     assert out[1]["result"]["resources"][0]["uri"] == A.SCREENSHOT_URI
     assert out[2]["result"]["contents"][0]["blob"]
     assert "error" in out[3]
