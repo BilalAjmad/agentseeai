@@ -21,7 +21,8 @@
 - mypy passes with zero errors; CI enforces ruff + mypy
 
 ### Changed
-- 54 headless tests
+- 56 headless tests
+- Optional OpenAI driver (`agentseeai_agent.py`) sends the actual screenshot image to vision models and restricts model-chosen actions to a whitelist
 
 ## [2.4.0] - 2026-12-27
 

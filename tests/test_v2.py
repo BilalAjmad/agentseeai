@@ -764,3 +764,70 @@ def test_windows_ocr_inside_running_loop():
     async def caller():
         return A._OCR._win_words(PIL.Image.new("RGB", (60, 30), "white"))
     assert isinstance(asyncio.run(caller()), list)
+
+
+# ---------------------------------------------------------------- optional OpenAI driver
+def test_agent_driver_sends_image_and_blocks_bad_action(monkeypatch, tmp_path):
+    import importlib.util
+    from types import SimpleNamespace
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("agentseeai_agent", root / "agentseeai_agent.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    shot = tmp_path / "last.jpg"
+    shot.write_bytes(b"\xff\xd8fakejpeg")
+    img = mod._image_message(str(shot))
+    assert img and img["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert mod._image_message(str(tmp_path / "missing.jpg")) is None
+
+    calls = []
+    monkeypatch.setattr(mod, "run_cli", lambda *a: calls.append(a) or ("screenshot: " + str(shot) if a == ("shot",) else "ok"))
+    decisions = iter([
+        '{"action": "click", "args": [10, 20], "done": false}',
+        '{"action": "shell", "args": ["evil"], "done": false}',
+        '{"action": null, "done": true}',
+    ])
+    seen = []
+
+    class FakeChat:
+        def create(self, model, messages, temperature):
+            seen.append(messages[-1])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=next(decisions)))])
+
+    monkeypatch.setattr(mod, "OpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=FakeChat())))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sys, "argv", ["agentseeai_agent.py", "--task", "test"])
+    mod.main()
+    assert ("click", "10", "20") in calls
+    assert ("shell", "evil") not in calls
+    assert any(isinstance(m["content"], list) and len(m["content"]) == 2 for m in seen)
+
+
+def test_soak_ring_actions_shots_and_logs(fake_desktop, monkeypatch, tmp_path):
+    """Short deterministic soak: ring + actions + ephemeral shots + event rotation."""
+    import PIL.Image
+    monkeypatch.setattr(A, "SHOT_DIR", tmp_path / "shots")
+    monkeypatch.setattr(A, "EVENTS_PATH", tmp_path / "events.jsonl")
+    monkeypatch.setattr(A, "_session_log", [])
+    monkeypatch.setattr(A, "_action_times", [])
+    monkeypatch.setattr(A, "check_rate_limit", lambda: None)
+    monkeypatch.setattr(A._E, "grab", lambda region=None: PIL.Image.new("RGB", (320, 200), (10, 20, 30)))
+    monkeypatch.setitem(A.CFG, "events_max_bytes", 1000)
+    monkeypatch.setitem(A.CFG, "settle_ms", 0)
+    A._E._img = None
+    A._E.start_ring()
+    try:
+        assert _wait_until(lambda: A._E._img is not None)
+        for _ in range(40):
+            img, msg = A.click(10, 10, no_look=True)
+            A.log_action("click", {}, msg, changed=0.0)
+            A._save_shot(img or A._E.frame())
+        for _ in range(40):
+            assert A._E.frame() is not None
+        shots = list((tmp_path / "shots").glob("last.*"))
+        assert len(shots) == 1
+        assert (tmp_path / "events.jsonl").exists()
+    finally:
+        A._E.stop_ring()
+    assert _wait_until(lambda: not A._E._ring_on)

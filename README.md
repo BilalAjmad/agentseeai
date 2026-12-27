@@ -24,7 +24,7 @@ agentseeai has NO brain. It does NOT think, does NOT decide, and does NOT contai
 - [x] Browser/CDP channel, Windows OCR, optional DXGI/SendInput backends
 - [x] MCP resources + progress, tool profiles, multi-agent leases, `trace`
 - [x] `BODY-GUIDE.md` — brain-body co-design manual for any AI model
-- [x] 54 headless tests passing
+- [x] 56 headless tests passing
 - [x] Fast-server auth intentionally NOT added: the server binds 127.0.0.1 only, by design
 
 ## Quick demo (3 lines)
@@ -257,7 +257,7 @@ Prints lazy-import time, frame fresh/cached time, OCR time, cache-hit time, and 
 cd agentseeai && python -m pytest tests/ -q
 agentseeai doctor && agentseeai bench
 ```
-54 tests, headless-safe (no display needed).
+56 tests, headless-safe (no display needed).
 
 ## Brain-body co-design
 
@@ -270,7 +270,7 @@ Point your agent at it (or paste it into its instructions) so the brain uses the
 - `agentseeai/_core.py` - core (single module)
 - `agentseeai/__init__.py` - package entry
 - `BODY-GUIDE.md` - agent-facing body manual
-- `tests/test_v2.py` - 54 tests
+- `tests/test_v2.py` - 56 tests
 - `README.md` - this file
 - `LICENSE` - MIT
 
